@@ -1,26 +1,35 @@
-//! clipin — Rust replica of clipin.ps1 (exact-behavior port)
+//! clipin — Rust replica of clipin.ps1 (exact-behavior port + dual CF_HDROP / CF_UNICODETEXT)
 //! Build: cargo build --release
 //! Cargo.toml deps: winapi { features=["winuser","winbase","stringapiset","errhandlingapi"] }, glob, atty
 
 use std::env;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
 // ---------------------------------------------------------------------------
+// WIN32 MULTI-FORMAT CLIPBOARD ENGINE
+// ---------------------------------------------------------------------------
 mod clipboard {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::ptr;
-    
-    use winapi::um::winbase::{GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use std::thread;
+    use std::time::Duration;
+
+    use winapi::um::errhandlingapi::GetLastError;
+    use winapi::um::winbase::{
+        GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use winapi::um::winuser::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+        SetClipboardData,
     };
 
     const CF_UNICODETEXT: u32 = 13;
     const CF_HDROP: u32 = 15;
+    const DROPEFFECT_COPY: u32 = 1;
 
     // DROPFILES header: 20 bytes { pFiles:DWORD=20, pt:{x,y}=0,0, fNC:BOOL=0, fWide:BOOL=1 }
     #[repr(C)]
@@ -32,136 +41,251 @@ mod clipboard {
         f_wide: i32,
     }
 
-    unsafe fn galloc_copy(bytes: &[u8]) -> Result<*mut winapi::ctypes::c_void, String> {
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    struct ClipboardSession;
+
+    impl ClipboardSession {
+        fn acquire() -> Result<Self, String> {
+            let mut delay_ms = 1u64;
+            for attempt in 0..16 {
+                unsafe {
+                    if OpenClipboard(ptr::null_mut()) != 0 {
+                        return Ok(Self);
+                    }
+                }
+                if attempt < 4 {
+                    thread::yield_now();
+                } else {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = (delay_ms * 2).min(32);
+                }
+            }
+            let err = unsafe { GetLastError() };
+            Err(format!("OpenClipboard failed (Win32 error {})", err))
+        }
+
+        #[inline]
+        fn empty(&self) {
+            unsafe {
+                EmptyClipboard();
+            }
+        }
+    }
+
+    impl Drop for ClipboardSession {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    unsafe fn alloc_unicode_text_direct(text: &str) -> Result<*mut winapi::ctypes::c_void, String> {
+        let utf16_units: usize = text.encode_utf16().count() + 1;
+        let byte_len = utf16_units
+            .checked_mul(2)
+            .ok_or_else(|| "UTF-16 byte size overflow".to_string())?;
+
+        let h = GlobalAlloc(GMEM_MOVEABLE, byte_len);
         if h.is_null() {
             return Err("GlobalAlloc failed".into());
         }
-        let p = GlobalLock(h);
+        let p = GlobalLock(h) as *mut u16;
         if p.is_null() {
             GlobalFree(h);
             return Err("GlobalLock failed".into());
         }
-        ptr::copy_nonoverlapping(bytes.as_ptr(), p as *mut u8, bytes.len());
+
+        let mut offset = 0usize;
+        for unit in text.encode_utf16() {
+            *p.add(offset) = unit;
+            offset += 1;
+        }
+        *p.add(offset) = 0;
+
         GlobalUnlock(h);
         Ok(h)
     }
 
-    // Sets clipboard data from an already-allocated global handle. On failure,
-    // frees the handle (ownership only transfers to the clipboard on success —
-    // Win32 contract, not automatic) and returns Err instead of silently
-    // reporting success.
+    unsafe fn alloc_hdrop_direct(paths: &[String]) -> Result<*mut winapi::ctypes::c_void, String> {
+        let hdr_size = std::mem::size_of::<DropFiles>();
+        let mut total_u16 = 1usize; // final terminating NUL
+        for p in paths {
+            total_u16 += OsStr::new(p).encode_wide().count() + 1;
+        }
+        let total_bytes = hdr_size + total_u16 * 2;
+
+        let h = GlobalAlloc(GMEM_MOVEABLE, total_bytes);
+        if h.is_null() {
+            return Err("GlobalAlloc failed".into());
+        }
+        let base = GlobalLock(h) as *mut u8;
+        if base.is_null() {
+            GlobalFree(h);
+            return Err("GlobalLock failed".into());
+        }
+
+        let hdr_ptr = base as *mut DropFiles;
+        ptr::write(
+            hdr_ptr,
+            DropFiles {
+                p_files: hdr_size as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            },
+        );
+
+        let mut cursor = base.add(hdr_size) as *mut u16;
+        for p in paths {
+            for unit in OsStr::new(p).encode_wide() {
+                *cursor = unit;
+                cursor = cursor.add(1);
+            }
+            *cursor = 0;
+            cursor = cursor.add(1);
+        }
+        *cursor = 0; // double-NUL
+
+        GlobalUnlock(h);
+        Ok(h)
+    }
+
+    unsafe fn set_preferred_drop_effect_copy() {
+        const FMT_NAME: &[u16] = &[
+            b'P' as u16, b'r' as u16, b'e' as u16, b'f' as u16, b'e' as u16, b'r' as u16,
+            b'r' as u16, b'e' as u16, b'd' as u16, b' ' as u16, b'D' as u16, b'r' as u16,
+            b'o' as u16, b'p' as u16, b'E' as u16, b'f' as u16, b'f' as u16, b'e' as u16,
+            b'c' as u16, b't' as u16, 0,
+        ];
+        let fmt = RegisterClipboardFormatW(FMT_NAME.as_ptr());
+        if fmt == 0 {
+            return;
+        }
+        let h = GlobalAlloc(GMEM_MOVEABLE, 4);
+        if h.is_null() {
+            return;
+        }
+        let p = GlobalLock(h) as *mut u32;
+        if p.is_null() {
+            GlobalFree(h);
+            return;
+        }
+        *p = DROPEFFECT_COPY;
+        GlobalUnlock(h);
+        if SetClipboardData(fmt, h).is_null() {
+            GlobalFree(h);
+        }
+    }
+
     unsafe fn set_clip_data(fmt: u32, h: *mut winapi::ctypes::c_void) -> Result<(), String> {
         if SetClipboardData(fmt, h).is_null() {
             GlobalFree(h);
-            CloseClipboard();
             return Err(format!("SetClipboardData failed for format {}", fmt));
         }
         Ok(())
     }
 
     pub fn set_text(text: &str) -> Result<(), String> {
+        let session = ClipboardSession::acquire()?;
+        session.empty();
         unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return Err("OpenClipboard failed".into());
-            }
-            EmptyClipboard();
-            let wide: Vec<u16> = OsStr::new(text)
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect();
-            let bytes = std::slice::from_raw_parts(
-                wide.as_ptr() as *const u8,
-                wide.len() * 2,
-            );
-            let h = galloc_copy(bytes).map_err(|e| {
-                CloseClipboard();
-                e
-            })?;
-            set_clip_data(CF_UNICODETEXT, h)?;
-            CloseClipboard();
-            Ok(())
-        }
-    }
-
-    pub fn get_text() -> Result<String, String> {
-        unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return Err("OpenClipboard failed".into());
-            }
-            let h = GetClipboardData(CF_UNICODETEXT);
-            if h.is_null() {
-                CloseClipboard();
-                return Ok(String::new()); // empty clipboard, not an error (PS parity)
-            }
-            let p = GlobalLock(h) as *const u16;
-            if p.is_null() {
-                CloseClipboard();
-                return Ok(String::new());
-            }
-            let mut len = 0usize;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            let slice = std::slice::from_raw_parts(p, len);
-            let s = std::ffi::OsString::from_wide(slice)
-                .into_string()
-                .unwrap_or_default();
-            GlobalUnlock(h);
-            CloseClipboard();
-            Ok(s)
+            let h = alloc_unicode_text_direct(text)?;
+            set_clip_data(CF_UNICODETEXT, h)
         }
     }
 
     pub fn set_file_drop(paths: &[String]) -> Result<(), String> {
+        let session = ClipboardSession::acquire()?;
+        session.empty();
         unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
-                return Err("OpenClipboard failed".into());
-            }
-            EmptyClipboard();
-
-            let mut names: Vec<u16> = Vec::new();
-            for p in paths {
-                names.extend(OsStr::new(p).encode_wide());
-                names.push(0);
-            }
-            names.push(0); // double-NUL
-
-            let hdr = DropFiles {
-                p_files: std::mem::size_of::<DropFiles>() as u32,
-                pt_x: 0,
-                pt_y: 0,
-                f_nc: 0,
-                f_wide: 1,
-            };
-            let hdr_bytes = std::slice::from_raw_parts(
-                (&hdr as *const DropFiles) as *const u8,
-                std::mem::size_of::<DropFiles>(),
-            );
-            let name_bytes = std::slice::from_raw_parts(
-                names.as_ptr() as *const u8,
-                names.len() * 2,
-            );
-            let mut buf = Vec::with_capacity(hdr_bytes.len() + name_bytes.len());
-            buf.extend_from_slice(hdr_bytes);
-            buf.extend_from_slice(name_bytes);
-
-            let h = galloc_copy(&buf).map_err(|e| {
-                CloseClipboard();
-                e
-            })?;
+            let h = alloc_hdrop_direct(paths)?;
             set_clip_data(CF_HDROP, h)?;
-            CloseClipboard();
+            set_preferred_drop_effect_copy();
             Ok(())
         }
     }
 
-    pub fn clear() {
+    pub fn set_text_and_files(text: &str, paths: &[String]) -> Result<(), String> {
+        let session = ClipboardSession::acquire()?;
+        session.empty();
         unsafe {
-            if OpenClipboard(ptr::null_mut()) != 0 {
-                EmptyClipboard();
-                CloseClipboard();
+            if !paths.is_empty() {
+                let h_drop = alloc_hdrop_direct(paths)?;
+                set_clip_data(CF_HDROP, h_drop)?;
+                set_preferred_drop_effect_copy();
             }
+            let h_text = alloc_unicode_text_direct(text)?;
+            set_clip_data(CF_UNICODETEXT, h_text)?;
+            Ok(())
+        }
+    }
+
+    pub fn get_snapshot() -> (String, Vec<String>) {
+        let _session = match ClipboardSession::acquire() {
+            Ok(s) => s,
+            Err(_) => return (String::new(), Vec::new()),
+        };
+
+        let mut text_out = String::new();
+        let mut files_out = Vec::new();
+
+        unsafe {
+            let h_text = GetClipboardData(CF_UNICODETEXT);
+            if !h_text.is_null() {
+                let max_bytes = GlobalSize(h_text);
+                let max_u16 = max_bytes / 2;
+                let p = GlobalLock(h_text) as *const u16;
+                if !p.is_null() && max_u16 > 0 {
+                    let mut len = 0usize;
+                    while len < max_u16 && *p.add(len) != 0 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(p, len);
+                    text_out = OsString::from_wide(slice).into_string().unwrap_or_default();
+                    GlobalUnlock(h_text);
+                }
+            }
+
+            let h_drop = GetClipboardData(CF_HDROP);
+            if !h_drop.is_null() {
+                let max_bytes = GlobalSize(h_drop);
+                let p = GlobalLock(h_drop) as *const u8;
+                if !p.is_null() && max_bytes >= std::mem::size_of::<DropFiles>() {
+                    let hdr = &*(p as *const DropFiles);
+                    let offset = hdr.p_files as usize;
+                    if hdr.f_wide != 0 && offset < max_bytes {
+                        let max_u16 = (max_bytes - offset) / 2;
+                        let base_u16 = p.add(offset) as *const u16;
+                        let mut idx = 0usize;
+                        while idx < max_u16 && *base_u16.add(idx) != 0 {
+                            let start = idx;
+                            while idx < max_u16 && *base_u16.add(idx) != 0 {
+                                idx += 1;
+                            }
+                            let slice =
+                                std::slice::from_raw_parts(base_u16.add(start), idx - start);
+                            if let Ok(s) = OsString::from_wide(slice).into_string() {
+                                files_out.push(s);
+                            }
+                            idx += 1;
+                        }
+                    }
+                    GlobalUnlock(h_drop);
+                }
+            }
+        }
+
+        (text_out, files_out)
+    }
+
+    pub fn get_text() -> Result<String, String> {
+        Ok(get_snapshot().0)
+    }
+
+    pub fn clear() {
+        if let Ok(session) = ClipboardSession::acquire() {
+            session.empty();
         }
     }
 }
@@ -171,65 +295,76 @@ mod imgutil {
     use std::path::Path;
 
     pub fn is_image(path: &str) -> bool {
-        matches!(
+        let ext = Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        ext.eq_ignore_ascii_case("png")
+            || ext.eq_ignore_ascii_case("jpg")
+            || ext.eq_ignore_ascii_case("jpeg")
+            || ext.eq_ignore_ascii_case("bmp")
+            || ext.eq_ignore_ascii_case("gif")
+            || ext.eq_ignore_ascii_case("tif")
+            || ext.eq_ignore_ascii_case("tiff")
+    }
+
+    pub fn mime(path: &str, fmt_override: Option<&str>) -> &'static str {
+        let ext = fmt_override.unwrap_or_else(|| {
             Path::new(path)
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|s| s.to_lowercase())
-                .as_deref(),
-            Some("png") | Some("jpg") | Some("jpeg") | Some("bmp") | Some("gif")
-                | Some("tif") | Some("tiff")
-        )
-    }
-
-    // `fmt_override` implements the documented `--fmt:<ext>` flag: when set,
-    // it takes precedence over the file's own extension for MIME purposes
-    // (used by `--data` URIs). It does not re-encode pixel data — this is a
-    // label override, not a format conversion.
-    pub fn mime(path: &str, fmt_override: Option<&str>) -> &'static str {
-        let ext = fmt_override
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| {
-                Path::new(path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .to_lowercase();
-        match ext.as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "bmp" => "image/bmp",
-            "gif" => "image/gif",
-            "tif" | "tiff" => "image/tiff",
-            _ => "image/png",
+                .unwrap_or("")
+        });
+        if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+            "image/jpeg"
+        } else if ext.eq_ignore_ascii_case("bmp") {
+            "image/bmp"
+        } else if ext.eq_ignore_ascii_case("gif") {
+            "image/gif"
+        } else if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") {
+            "image/tiff"
+        } else {
+            "image/png"
         }
     }
 
-    pub fn to_base64(data: &[u8]) -> String {
-        const C: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-        for ch in data.chunks(3) {
-            let b0 = if ch.len() > 0 { ch.get(0).copied().unwrap_or(0) as u32 } else { 0 };
-            let b1 = if ch.len() > 1 { ch.get(1).copied().unwrap_or(0) as u32 } else { 0 };
-            let b2 = if ch.len() > 2 { ch.get(2).copied().unwrap_or(0) as u32 } else { 0 };
-            let n = (b0 << 16) | (b1 << 8) | b2;
-            out.push(C[((n >> 18) & 63) as usize] as char);
-            out.push(C[((n >> 12) & 63) as usize] as char);
-            out.push(if ch.len() > 1 { C[((n >> 6) & 63) as usize] as char } else { '=' });
-            out.push(if ch.len() > 2 { C[(n & 63) as usize] as char } else { '=' });
+    pub fn push_base64(out: &mut String, data: &[u8]) {
+        const LUT: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        out.reserve((data.len() + 2) / 3 * 4);
+
+        let mut chunks = data.chunks_exact(3);
+        for ch in &mut chunks {
+            let n = ((ch[0] as u32) << 16) | ((ch[1] as u32) << 8) | (ch[2] as u32);
+            out.push(LUT[((n >> 18) & 63) as usize] as char);
+            out.push(LUT[((n >> 12) & 63) as usize] as char);
+            out.push(LUT[((n >> 6) & 63) as usize] as char);
+            out.push(LUT[(n & 63) as usize] as char);
         }
-        out
+
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let b0 = rem[0] as u32;
+            let b1 = if rem.len() > 1 { rem[1] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8);
+            out.push(LUT[((n >> 18) & 63) as usize] as char);
+            out.push(LUT[((n >> 12) & 63) as usize] as char);
+            out.push(if rem.len() > 1 {
+                LUT[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            out.push('=');
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 mod pathutil {
     use glob::glob;
-    use std::path::Path;
-    use std::fs;
     use std::cell::RefCell;
     use std::collections::HashMap;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     struct IgnoreRule {
         pattern: glob::Pattern,
@@ -237,66 +372,70 @@ mod pathutil {
     }
 
     struct GitignoreCache {
-        rules: HashMap<String, Vec<IgnoreRule>>,
+        rules: HashMap<PathBuf, Vec<IgnoreRule>>,
     }
 
     impl GitignoreCache {
         fn new() -> Self {
-            Self { rules: HashMap::new() }
-        }
-
-        fn populate(&mut self, dir: &Path) {
-            let key = dir.to_string_lossy().to_string();
-            if !self.rules.contains_key(&key) {
-                let mut rules = Vec::new();
-                let gi_path = dir.join(".gitignore");
-                if gi_path.exists() {
-                    if let Ok(content) = fs::read_to_string(&gi_path) {
-                        for line in content.lines() {
-                            let mut trimmed = line.trim().to_string();
-                            if trimmed.is_empty() || trimmed.starts_with('#') { continue; }
-
-                            trimmed = trimmed.replace('\\', "/");
-                            let is_unignore = trimmed.starts_with('!');
-                            if is_unignore {
-                                trimmed.remove(0);
-                            }
-
-                            if trimmed.ends_with('/') {
-                                trimmed.pop();
-                            }
-
-                            let is_anchored = trimmed.starts_with('/');
-                            if is_anchored {
-                                trimmed.remove(0);
-                            }
-
-                            let mut glob_strs = Vec::new();
-                            if is_anchored {
-                                glob_strs.push(trimmed.clone());
-                                glob_strs.push(format!("{}/**/*", trimmed));
-                            } else {
-                                glob_strs.push(trimmed.clone());
-                                glob_strs.push(format!("**/{}", trimmed));
-                                glob_strs.push(format!("{}/**/*", trimmed));
-                                glob_strs.push(format!("**/{}/**/*", trimmed));
-                            }
-
-                            for gs in glob_strs {
-                                if let Ok(p) = glob::Pattern::new(&gs) {
-                                    rules.push(IgnoreRule { pattern: p, is_unignore });
-                                }
-                            }
-                        }
-                    }
-                }
-                self.rules.insert(key, rules);
+            Self {
+                rules: HashMap::new(),
             }
         }
 
+        fn populate(&mut self, dir: &Path) {
+            if self.rules.contains_key(dir) {
+                return;
+            }
+            let mut rules = Vec::new();
+            let gi_path = dir.join(".gitignore");
+            if let Ok(content) = fs::read_to_string(&gi_path) {
+                for line in content.lines() {
+                    let mut trimmed = line.trim().to_string();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    trimmed = trimmed.replace('\\', "/");
+                    let is_unignore = trimmed.starts_with('!');
+                    if is_unignore {
+                        trimmed.remove(0);
+                    }
+                    if trimmed.ends_with('/') {
+                        trimmed.pop();
+                    }
+                    let is_anchored = trimmed.starts_with('/');
+                    if is_anchored {
+                        trimmed.remove(0);
+                    }
+
+                    let candidates = if is_anchored {
+                        vec![trimmed.clone(), format!("{}/**/*", trimmed)]
+                    } else {
+                        vec![
+                            trimmed.clone(),
+                            format!("**/{}", trimmed),
+                            format!("{}/**/*", trimmed),
+                            format!("**/{}/**/*", trimmed),
+                        ]
+                    };
+
+                    for gs in candidates {
+                        if let Ok(p) = glob::Pattern::new(&gs) {
+                            rules.push(IgnoreRule {
+                                pattern: p,
+                                is_unignore,
+                            });
+                        }
+                    }
+                }
+            }
+            self.rules.insert(dir.to_path_buf(), rules);
+        }
+
         fn evaluate(&self, dir: &Path, p: &Path, current_ignored: &mut bool) {
-            let key = dir.to_string_lossy().to_string();
-            if let Some(rules) = self.rules.get(&key) {
+            if let Some(rules) = self.rules.get(dir) {
+                if rules.is_empty() {
+                    return;
+                }
                 if let Ok(rel) = p.strip_prefix(dir) {
                     let rel_str = rel.to_string_lossy().replace('\\', "/");
                     let opts = glob::MatchOptions {
@@ -314,9 +453,13 @@ mod pathutil {
         }
     }
 
-    pub fn expand(patterns: &[String], recursive: bool, exts: &[String], current_dir: &Path) -> Vec<String> {
+    pub fn expand(
+        patterns: &[String],
+        recursive: bool,
+        exts: &[String],
+        current_dir: &Path,
+    ) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-
         let mut includes = Vec::new();
         let mut excludes_str = Vec::new();
         let mut excludes_glob = Vec::new();
@@ -341,9 +484,11 @@ mod pathutil {
         let cache = RefCell::new(GitignoreCache::new());
 
         let matches_ext = |p: &Path| -> bool {
-            if exts.is_empty() { return true; }
-            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
-            exts.iter().any(|x| x.to_lowercase() == ext)
+            if exts.is_empty() {
+                return true;
+            }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
         };
 
         let is_excluded = |p: &Path| -> bool {
@@ -354,10 +499,7 @@ mod pathutil {
                 p_str.clone()
             };
 
-            let components: Vec<_> = p_str.split('/').collect();
-            let rel_components: Vec<_> = rel_p_str.split('/').collect();
-
-            if components.contains(&".git") || rel_components.contains(&".git") {
+            if p_str.split('/').any(|c| c == ".git") || rel_p_str.split('/').any(|c| c == ".git") {
                 return true;
             }
 
@@ -369,7 +511,9 @@ mod pathutil {
 
             for ex in &excludes_str {
                 let ex_trim = ex.trim_end_matches('/');
-                if components.contains(&ex_trim) || rel_components.contains(&ex_trim) {
+                if p_str.split('/').any(|c| c == ex_trim)
+                    || rel_p_str.split('/').any(|c| c == ex_trim)
+                {
                     return true;
                 }
                 if ex.contains('/') && (p_str.contains(ex) || rel_p_str.contains(ex)) {
@@ -382,20 +526,25 @@ mod pathutil {
             let mut curr = if p.is_dir() { Some(p) } else { p.parent() };
 
             while let Some(c) = curr {
-                ancestors.push(c.to_path_buf());
-                if c == current_dir || c.join(".git").exists() { break; }
+                ancestors.push(c);
+                if c == current_dir || c.join(".git").exists() {
+                    break;
+                }
                 curr = c.parent();
             }
-            ancestors.reverse();
 
-            for anc in &ancestors {
+            for &anc in ancestors.iter().rev() {
                 cache.borrow_mut().populate(anc);
                 cache.borrow().evaluate(anc, p, &mut ignored_by_gi);
             }
 
             if ignored_by_gi {
                 for exp in &explicit_includes {
-                    if rel_p_str == *exp || rel_p_str.starts_with(&format!("{}/", exp)) || p_str == *exp {
+                    if rel_p_str == *exp
+                        || (rel_p_str.starts_with(exp.as_str())
+                            && rel_p_str.as_bytes().get(exp.len()) == Some(&b'/'))
+                        || p_str == *exp
+                    {
                         ignored_by_gi = false;
                         break;
                     }
@@ -415,8 +564,7 @@ mod pathutil {
                 };
                 if let Ok(it) = glob(&g) {
                     for e in it.flatten() {
-                        if is_excluded(&e) { continue; }
-                        if e.is_file() && matches_ext(&e) {
+                        if !is_excluded(&e) && e.is_file() && matches_ext(&e) {
                             out.push(abs(&e));
                         }
                     }
@@ -424,11 +572,6 @@ mod pathutil {
                 continue;
             }
 
-            // Wildcard pattern (e.g. "*.rs") or a literal filename. glob(pat)
-            // alone only searches the current directory — --recursive must
-            // also search subdirectories for wildcard patterns, not just for
-            // literal directory arguments (previously --r had no effect at
-            // all on a bare "*.rs"-style pattern).
             let mut search_patterns = vec![pat.clone()];
             if recursive && (pat.contains('*') || pat.contains('?')) {
                 search_patterns.push(format!("**/{}", pat));
@@ -441,14 +584,16 @@ mod pathutil {
                     Err(_) => continue,
                 };
                 for e in it.flatten() {
-                    if is_excluded(&e) { continue; }
+                    if is_excluded(&e) {
+                        continue;
+                    }
                     if e.is_dir() {
                         if recursive {
                             let g = format!("{}/**/*", e.display());
                             if let Ok(sub_it) = glob(&g) {
                                 for sub_e in sub_it.flatten() {
-                                    if is_excluded(&sub_e) { continue; }
-                                    if sub_e.is_file() && matches_ext(&sub_e) {
+                                    if !is_excluded(&sub_e) && sub_e.is_file() && matches_ext(&sub_e)
+                                    {
                                         out.push(abs(&sub_e));
                                         matched = true;
                                     }
@@ -464,7 +609,7 @@ mod pathutil {
 
             if !matched {
                 if p.is_file() && matches_ext(p) && !is_excluded(p) {
-                    out.push(abs(p)); // literal fallback
+                    out.push(abs(p));
                 } else {
                     eprintln!("No files matched: {}", pat);
                 }
@@ -476,7 +621,7 @@ mod pathutil {
     }
 
     fn abs(p: &Path) -> String {
-        std::fs::canonicalize(p)
+        fs::canonicalize(p)
             .map(|c| {
                 let s = c.to_string_lossy().to_string();
                 s.strip_prefix(r"\\?\").map(|x| x.to_string()).unwrap_or(s)
@@ -487,51 +632,107 @@ mod pathutil {
 
 // ---------------------------------------------------------------------------
 mod bundle {
-    pub struct Rec {
-        pub name: String,
-        pub typ: String,
-        pub content: String,
+    use crate::imgutil;
+    use std::fs;
+    use std::path::Path;
+
+    #[inline]
+    fn max_backtick_run(bytes: &[u8]) -> usize {
+        let mut run = 0usize;
+        let mut max_run = 0usize;
+        for &b in bytes {
+            if b == b'`' {
+                run += 1;
+                if run > max_run {
+                    max_run = run;
+                }
+            } else {
+                run = 0;
+            }
+        }
+        max_run
     }
 
-    // Fence length is computed per-file, not globally: one file containing a
-    // long backtick run (e.g. a markdown doc with its own fenced examples,
-    // or this very source file's default-fence string) must not inflate the
-    // fence used for every *other* file in the same bundle.
-    pub fn to_llm(files: &[Rec], base_fence: &str, is_default: bool) -> String {
-        let mut s = String::new();
-        for f in files {
-            let fence = if is_default {
-                let mut run = 0usize;
-                let mut max_run = 0usize;
-                for c in f.content.chars() {
-                    if c == '`' {
-                        run += 1;
-                        if run > max_run {
-                            max_run = run;
-                        }
-                    } else {
-                        run = 0;
-                    }
-                }
-                "`".repeat(std::cmp::max(3, max_run + 1))
-            } else {
-                base_fence.to_string()
-            };
+    pub fn stream_llm_bundle(
+        out: &mut String,
+        files: &[String],
+        current_dir: &Path,
+        base_fence: &str,
+        is_default_fence: bool,
+        trace: bool,
+    ) {
+        let mut emitted = 0usize;
 
-            s.push_str(&f.name);
-            s.push('\n');
-            s.push_str(&fence);
-            s.push_str(&f.typ);
-            s.push('\n');
-            s.push_str(&f.content);
-            if !f.content.is_empty() && !f.content.ends_with('\n') {
-                s.push('\n');
+        for f in files {
+            let name = crate::get_relative_name(f, current_dir);
+
+            if imgutil::is_image(f) {
+                match fs::read(f) {
+                    Ok(raw) => {
+                        if emitted > 0 {
+                            out.push_str("\n\n");
+                        }
+                        emitted += 1;
+                        let fence = if is_default_fence { "```" } else { base_fence };
+                        out.push_str(&name);
+                        out.push('\n');
+                        out.push_str(fence);
+                        out.push_str("base64\n");
+                        imgutil::push_base64(out, &raw);
+                        out.push('\n');
+                        out.push_str(fence);
+                    }
+                    Err(e) => crate::tr(trace, "SKIP", &format!("{}: {}", f, e)),
+                }
+            } else {
+                match fs::read_to_string(f) {
+                    Ok(content) => {
+                        if emitted > 0 {
+                            out.push_str("\n\n");
+                        }
+                        emitted += 1;
+
+                        let ext = Path::new(f)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("txt");
+
+                        let fence_len = if is_default_fence {
+                            std::cmp::max(3, max_backtick_run(content.as_bytes()) + 1)
+                        } else {
+                            0
+                        };
+
+                        out.push_str(&name);
+                        out.push('\n');
+                        if is_default_fence {
+                            for _ in 0..fence_len {
+                                out.push('`');
+                            }
+                        } else {
+                            out.push_str(base_fence);
+                        }
+                        for ch in ext.chars() {
+                            out.push(ch.to_ascii_lowercase());
+                        }
+                        out.push('\n');
+                        out.push_str(&content);
+                        if !content.is_empty() && !content.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        if is_default_fence {
+                            for _ in 0..fence_len {
+                                out.push('`');
+                            }
+                        } else {
+                            out.push_str(base_fence);
+                        }
+                    }
+                    Err(e) => crate::tr(trace, "SKIP", &format!("{}: {}", f, e)),
+                }
             }
-            s.push_str(&fence);
-            s.push('\n');
-            s.push('\n');
         }
-        s.trim_end_matches(['\r', '\n']).to_string()
     }
 }
 
@@ -544,6 +745,8 @@ struct Cfg {
     as_data: bool,
     as_filedrop: bool,
     as_llm: bool,
+    raw: bool,
+    names: bool,
     recursive: bool,
     trace: bool,
     help: bool,
@@ -566,20 +769,49 @@ fn parse() -> Cfg {
             "--i" | "--image" => c.force_image = true,
             "--b" | "--b64" => c.as_b64 = true,
             "--d" | "--data" => c.as_data = true,
-            "--f" | "--file" | "--files" => { c.as_filedrop = true; c.as_llm = false; },
-            "--raw" => c.as_llm = false, // explicit opt-out to fallback TEXT
-            "--l" | "--llm" | "--tx" | "--text" => c.as_llm = true,
+            "--f" | "--file" | "--files" => {
+                c.as_filedrop = true;
+                c.as_llm = false;
+                c.raw = false;
+                c.names = false;
+            }
+            "--raw" => {
+                c.raw = true;
+                c.as_llm = false;
+                c.as_filedrop = false;
+                c.names = false;
+            }
+            "--names" => {
+                c.names = true;
+                c.as_llm = false;
+                c.raw = false;
+                c.as_filedrop = false;
+            }
+            "--l" | "--llm" | "--tx" | "--text" => {
+                c.as_llm = true;
+                c.raw = false;
+                c.as_filedrop = false;
+                c.names = false;
+            }
             "--r" | "--recursive" | "-r" => c.recursive = true,
             "--t" | "--trace" => c.trace = true,
             "--h" | "--help" => c.help = true,
             "--cwd" => c.cwd = true,
             s if s.starts_with("--fence:") => c.fence = s[8..].to_string(),
             s if s.starts_with("--ext=") => {
-                c.extensions.extend(s[6..].split(',').map(|x| x.trim().trim_start_matches('.').to_string()));
-            },
+                c.extensions.extend(
+                    s[6..]
+                        .split(',')
+                        .map(|x| x.trim().trim_start_matches('.').to_string()),
+                );
+            }
             s if s.starts_with("-e=") => {
-                c.extensions.extend(s[3..].split(',').map(|x| x.trim().trim_start_matches('.').to_string()));
-            },
+                c.extensions.extend(
+                    s[3..]
+                        .split(',')
+                        .map(|x| x.trim().trim_start_matches('.').to_string()),
+                );
+            }
             s if s.starts_with("--fmt:") => {
                 c.fmt_override = Some(s[6..].trim().trim_start_matches('.').to_lowercase());
             }
@@ -590,7 +822,7 @@ fn parse() -> Cfg {
     c
 }
 
-fn tr(on: bool, tag: &str, msg: &str) {
+pub fn tr(on: bool, tag: &str, msg: &str) {
     if on {
         eprintln!("  [{}] {}", tag, msg);
     }
@@ -608,15 +840,16 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --i --image           Force image mode (ignore extension)
     --b --b64             Encode image as Base64 text
     --d --data            Encode image as HTML base64 data URI
-    --f --file / --files  Copy as Explorer file-drop
-    --l --llm             Bundle file(s) with fenced-block markers (DEFAULT)
-    --raw                 Use raw text mode (disable LLM bundle format)
+    --f --file / --files  Copy as Explorer file-drop only
+    --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
+    --names               Copy only file name(s), one per line (text only)
+    --raw                 Use raw text mode (unfenced file contents) + file-drop
     --r --recursive       Recursive directory expansion
     -e=.., --ext=..       Filter by multiple extensions (comma-separated, e.g., -e=rs,toml)
     --tx --text           Alias for --llm
     --fmt:<ext>           Override declared MIME type for --data output
-                           (png | jpg | bmp | gif | tif) — label only, does
-                           not re-encode pixel data
+                            (png | jpg | bmp | gif | tif) — label only, does
+                            not re-encode pixel data
     --fence:<chars>       Fence marker series (default: 3 backticks)
     ![path]               Exclude path or glob pattern (e.g., !obj\)
 "#;
@@ -628,49 +861,56 @@ fn set_text_or_die(s: &str) {
     }
 }
 
-fn get_relative_name(f: &str, current_dir: &Path) -> String {
-    let current_dir_str = current_dir.to_string_lossy().to_string();
+fn set_text_and_files_or_die(s: &str, files: &[String]) {
+    if let Err(e) = clipboard::set_text_and_files(s, files) {
+        eprintln!("Error: {}", e);
+        process::exit(1);
+    }
+}
+
+pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
+    let current_dir_str = current_dir.to_string_lossy();
     if let Ok(rel) = Path::new(f).strip_prefix(current_dir) {
         rel.to_string_lossy().replace('\\', "/")
-    } else if f.to_lowercase().starts_with(&current_dir_str.to_lowercase()) {
+    } else if f.len() >= current_dir_str.len()
+        && f[..current_dir_str.len()].eq_ignore_ascii_case(&current_dir_str)
+    {
         let stripped = &f[current_dir_str.len()..];
         stripped.trim_start_matches(['\\', '/']).replace('\\', "/")
     } else {
-        Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
+        Path::new(f)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
 }
 
 fn main() {
     let cfg = parse();
-if cfg.cwd {
-    let current_dir = env::current_dir().unwrap();
-    let s = current_dir.to_string_lossy().to_string();
 
-    if cfg.append {
-        let mut cur = clipboard::get_text().unwrap_or_default();
-        if !cur.is_empty() {
-            cur.push('\n');
+    if cfg.cwd {
+        let current_dir: PathBuf = env::current_dir().unwrap();
+        let s = current_dir.to_string_lossy().to_string();
+
+        if cfg.append {
+            let mut cur = clipboard::get_text().unwrap_or_default();
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(&s);
+            set_text_or_die(&cur);
+        } else {
+            set_text_or_die(&s);
         }
-        cur.push_str(&s);
-        set_text_or_die(&cur);
-    } else {
-        set_text_or_die(&s);
+
+        println!("Current directory placed on clipboard.");
+        process::exit(0);
     }
-
-    println!("Current directory placed on clipboard.");
-    process::exit(0);
-}
-
 
     if cfg.help {
         print!("{}", HELP);
         process::exit(0);
     }
-    if cfg.paths.is_empty() {
-        print!("{}", HELP);
-        process::exit(0);
-    }
-    tr(cfg.trace, "PARSE", &format!("paths: {:?}", cfg.paths));
 
     // -----------------------------------------------------------------------
     // PIPED INPUT
@@ -706,6 +946,12 @@ if cfg.cwd {
         process::exit(0);
     }
 
+    if cfg.paths.is_empty() {
+        print!("{}", HELP);
+        process::exit(0);
+    }
+    tr(cfg.trace, "PARSE", &format!("paths: {:?}", cfg.paths));
+
     // -----------------------------------------------------------------------
     // RESOLVE PATHS
     // -----------------------------------------------------------------------
@@ -715,12 +961,42 @@ if cfg.cwd {
     tr(cfg.trace, "RESOLVE", &format!("{} file(s)", count));
 
     // -----------------------------------------------------------------------
-    // FILE-DROP
+    // FILE NAMES ONLY (--names): basenames, one per line, text only (no CF_HDROP)
+    // -----------------------------------------------------------------------
+    if cfg.names {
+        let names: Vec<String> = files
+            .iter()
+            .filter_map(|f| {
+                Path::new(f)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+            })
+            .collect();
+        let mut out = String::new();
+        if cfg.append {
+            let cur = clipboard::get_text().unwrap_or_default();
+            if !cur.is_empty() {
+                out.push_str(&cur);
+                out.push('\n');
+            }
+        }
+        out.push_str(&names.join("\n"));
+        set_text_or_die(&out);
+        println!("{} file name(s) placed on clipboard.", names.len());
+        process::exit(0);
+    }
+
+    // -----------------------------------------------------------------------
+    // EXPLICIT FILE-DROP ONLY (--f / --files)
     // -----------------------------------------------------------------------
     if cfg.as_filedrop {
-        let list: Vec<String> = files.clone();
+        let mut list: Vec<String> = files.clone();
         if cfg.append {
-            clipboard::clear();
+            let (_, mut existing_files) = clipboard::get_snapshot();
+            existing_files.extend(list);
+            existing_files.sort();
+            existing_files.dedup();
+            list = existing_files;
         }
         if let Err(e) = clipboard::set_file_drop(&list) {
             eprintln!("Error: {}", e);
@@ -733,63 +1009,22 @@ if cfg.cwd {
         process::exit(0);
     }
 
-    // Capture existing clipboard text for append
-    let mut clip_seed = String::new();
-    if cfg.append {
-        clip_seed = clipboard::get_text().unwrap_or_default();
+    // Capture existing clipboard text & files for append
+    let (clip_seed, drop_files) = if cfg.append {
+        let (existing_text, mut existing_files) = clipboard::get_snapshot();
+        existing_files.extend(files.iter().cloned());
+        existing_files.sort();
+        existing_files.dedup();
         clipboard::clear();
-    }
+        (existing_text, existing_files)
+    } else {
+        (String::new(), files.clone())
+    };
 
     // -----------------------------------------------------------------------
-    // AUTO-PROMOTE multi-file → file-drop
+    // LLM BUNDLE + FILE-DROP (Default & --llm)
     // -----------------------------------------------------------------------
-    if count > 1 && !cfg.as_llm && !cfg.append {
-        tr(cfg.trace, "AUTO", &format!("multi-file {} → file-drop", count));
-        if let Err(e) = clipboard::set_file_drop(&files) {
-            eprintln!("Error: {}", e);
-            process::exit(1);
-        }
-        println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
-        process::exit(0);
-    }
-
-    // -----------------------------------------------------------------------
-    // LLM BUNDLE (Now Default)
-    // -----------------------------------------------------------------------
-    if cfg.as_llm {
-        let mut recs = Vec::new();
-
-        for f in &files {
-            let name = get_relative_name(f, &current_dir);
-
-            if imgutil::is_image(f) {
-                match fs::read(f) {
-                    Ok(d) => recs.push(bundle::Rec {
-                        name,
-                        typ: "base64".into(),
-                        content: imgutil::to_base64(&d),
-                    }),
-                    Err(e) => tr(cfg.trace, "SKIP", &format!("{}: {}", f, e)),
-                }
-            } else {
-                let ext = Path::new(f)
-                    .extension()
-                    .map(|e| e.to_string_lossy().to_lowercase())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "txt".into());
-
-                match fs::read_to_string(f) {
-                    Ok(content) => recs.push(bundle::Rec { name, typ: ext, content }),
-                    Err(e) => tr(cfg.trace, "SKIP", &format!("{}: {}", f, e)),
-                }
-            }
-        }
-
-        // Per-file dynamic fence sizing happens inside bundle::to_llm.
-        // Built via repeat() rather than a literal fence string so this
-        // source file itself contains no 3-in-a-row backtick run —
-        // otherwise bundling clipin's own source with clipin would
-        // self-trigger the escalation on every invocation.
+    if cfg.as_llm && !cfg.as_b64 && !cfg.as_data && !cfg.force_image {
         let is_default = cfg.fence == "`".repeat(3);
 
         let mut out = String::new();
@@ -797,42 +1032,49 @@ if cfg.cwd {
             out.push_str(&clip_seed);
             out.push('\n');
         }
-        out.push_str(&bundle::to_llm(&recs, &cfg.fence, is_default));
-        set_text_or_die(&out);
+        bundle::stream_llm_bundle(
+            &mut out,
+            &files,
+            &current_dir,
+            &cfg.fence,
+            is_default,
+            cfg.trace,
+        );
+        let trimmed = out.trim_end_matches(['\r', '\n']);
+        set_text_and_files_or_die(trimmed, &drop_files);
         println!("LLM bundle ({} file(s)) placed on clipboard.", count);
         process::exit(0);
     }
 
     // -----------------------------------------------------------------------
-    // TEXT (raw mode, opted into via --raw)
+    // RAW TEXT MODE (--raw) + FILE-DROP (Unfenced file contents)
     // -----------------------------------------------------------------------
-    if !cfg.as_b64 && !cfg.as_data && !cfg.force_image {
+    if cfg.raw && !cfg.as_b64 && !cfg.as_data && !cfg.force_image {
         let mut buf: Vec<String> = Vec::new();
         if cfg.append && !clip_seed.is_empty() {
             buf.push(clip_seed.clone());
         }
         for f in &files {
-            let name = get_relative_name(f, &current_dir);
             match fs::read_to_string(f) {
                 Ok(content) => {
-                    tr(cfg.trace, "TEXT", &format!("{} chars from {}", content.len(), f));
-                    buf.push(name);
-                    buf.push(cfg.fence.clone());
-                    if !content.trim().is_empty() {
+                    tr(cfg.trace, "RAW", &format!("{} chars from {}", content.len(), f));
+                    if !content.is_empty() {
                         buf.push(content);
                     }
-                    buf.push(cfg.fence.clone());
-                    buf.push(String::new());
-                    buf.push(String::new());
                 }
-                Err(e) => tr(cfg.trace, "TEXT", &format!("read failed {}: {}", f, e)),
+                Err(e) => tr(cfg.trace, "RAW", &format!("read failed {}: {}", f, e)),
             }
         }
         let joined = buf.join("\n");
         if !joined.is_empty() {
-            clipboard::clear();
-            set_text_or_die(&joined);
-            println!("{} text file(s) placed on clipboard.", count);
+            set_text_and_files_or_die(&joined, &drop_files);
+            println!("{} raw text file(s) placed on clipboard.", count);
+        } else if !drop_files.is_empty() {
+            if let Err(e) = clipboard::set_file_drop(&drop_files) {
+                eprintln!("Error: {}", e);
+                process::exit(1);
+            }
+            println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
         } else {
             eprintln!("Clipboard is empty.");
         }
@@ -840,7 +1082,7 @@ if cfg.cwd {
     }
 
     // -----------------------------------------------------------------------
-    // SINGLE IMAGE
+    // SINGLE IMAGE (--i, --b64, --data)
     // -----------------------------------------------------------------------
     let file = match files.first() {
         Some(f) => f.clone(),
@@ -863,26 +1105,24 @@ if cfg.cwd {
             out.push_str(&clip_seed);
             out.push('\n');
         }
-        out.push_str(&imgutil::to_base64(&data));
-        clipboard::clear();
-        set_text_or_die(&out);
+        imgutil::push_base64(&mut out, &data);
+        set_text_and_files_or_die(&out, &drop_files);
         println!("Image placed on clipboard as Base64.");
         process::exit(0);
     }
 
     if cfg.as_data {
-        let uri = format!(
-            "data:{};base64,{}",
-            imgutil::mime(&file, cfg.fmt_override.as_deref()),
-            imgutil::to_base64(&data)
-        );
+        let mime_str = imgutil::mime(&file, cfg.fmt_override.as_deref());
         let mut out = String::new();
         if cfg.append && !clip_seed.is_empty() {
             out.push_str(&clip_seed);
             out.push('\n');
         }
-        out.push_str(&uri);
-        set_text_or_die(&out);
+        out.push_str("data:");
+        out.push_str(mime_str);
+        out.push_str(";base64,");
+        imgutil::push_base64(&mut out, &data);
+        set_text_and_files_or_die(&out, &drop_files);
         println!("Image placed on clipboard as HTML Base64 data URI.");
         process::exit(0);
     }

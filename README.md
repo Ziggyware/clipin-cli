@@ -54,6 +54,7 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `--d` | `--data` | Encode image as an HTML Base64 data URI |
 | `--f` | `--file` / `--files` | Copy as an Explorer file-drop (paste into a folder) |
 | `--l` | `--llm` / `--tx` | Bundle file(s) with fenced-block markers **(DEFAULT)** |
+| `--names` | | Copy only file names (one per line, text only) |
 | `--raw`| | Use legacy raw text mode (disables LLM bundle format) |
 | `--r` | `--recursive` | Recurse into directories |
 | `-e=..`| `--ext=..` | Filter by multiple extensions (comma-separated, e.g., `-e=rs,toml`) |
@@ -67,6 +68,7 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 - **LLM bundle** (Default, or `--l`) — concatenates every file into fenced blocks tagged by extension; images are embedded as Base64. Built for pasting a whole set of sources contextually into a chat model.
 - **Raw Text** (`--raw`) — writes the `path`, fence, file contents, and closing fence to the clipboard as plain Unicode text without bundle formatting.
 - **File-drop** (`--f`) — places the files on the clipboard so they paste into Explorer as if copied directly from a folder.
+- **File names** (`--names`) — copies only the resolved files' names (basename only, one per line) as plain text; no `CF_HDROP`, so it pastes as text rather than files. Composes with `-r` and `-e=..`; honors `--append` by prepending the previous clipboard text.
 - **Image Base64** (`--b`) — a single image as a raw Base64 string.
 - **Image data URI** (`--d`) — a single image as `data:<mime>;base64,…` for direct HTML embedding.
 - **Raw image** (a single image, no encoding flag) — the decoded bitmap itself, pasteable into image editors.
@@ -78,6 +80,7 @@ clipin src\ -r -e=rs,toml      # Recursively bundle all Rust and TOML files for 
 clipin notes.md                # Place notes.md on the clipboard as an LLM fenced block
 clipin config.json --raw       # Place config.json on the clipboard as raw text
 clipin report.pdf spec.docx -f # Two files -> Explorer file-drop
+clipin a.txt b.txt --names     # Copy only "a.txt\nb.txt" to the clipboard
 clipin logo.png --b64          # Image as a Base64 string
 clipin logo.png --data         # Image as an HTML data URI
 clipin diagram.png             # Raw image onto the clipboard

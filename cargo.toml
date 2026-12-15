@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-winapi = { version = "0.3", features = ["winuser", "shellapi", "winbase"] }
+winapi = { version = "0.3", features = ["winuser", "shellapi", "winbase", "errhandlingapi"] }
 glob = "0.3"
 atty = "0.2"
 
