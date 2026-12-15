@@ -1,12 +1,78 @@
 //! clipin — Rust replica of clipin.ps1 (exact-behavior port + dual CF_HDROP / CF_UNICODETEXT)
 //! Build: cargo build --release
-//! Cargo.toml deps: winapi { features=["winuser","winbase","stringapiset","errhandlingapi"] }, glob, atty
 
 use std::env;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+
+// ---------------------------------------------------------------------------
+// WIN32 STDIN PIPE DETECTION
+// ---------------------------------------------------------------------------
+mod stdin_pipe {
+    use std::io::{self, Read};
+    use std::ptr;
+    use winapi::um::fileapi::GetFileType;
+    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
+    use winapi::um::namedpipeapi::PeekNamedPipe;
+    use winapi::um::processenv::GetStdHandle;
+    use winapi::um::winbase::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, STD_INPUT_HANDLE};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum StdinSource {
+        Interactive,
+        PipedText(String),
+    }
+
+    pub fn read_if_piped() -> StdinSource {
+        unsafe {
+            let h = GetStdHandle(STD_INPUT_HANDLE);
+            if h.is_null() || h == INVALID_HANDLE_VALUE {
+                return StdinSource::Interactive;
+            }
+            let ftype = GetFileType(h);
+            match ftype {
+                FILE_TYPE_CHAR => StdinSource::Interactive,
+                FILE_TYPE_DISK => {
+                    let mut buf = Vec::new();
+                    if io::stdin().read_to_end(&mut buf).is_ok() {
+                        StdinSource::PipedText(String::from_utf8_lossy(&buf).into_owned())
+                    } else {
+                        StdinSource::Interactive
+                    }
+                }
+                FILE_TYPE_PIPE => {
+                    // Check if the pipe is actually connected or has data/writer;
+                    // if a GUI launcher attached a dead/closed anonymous pipe, PeekNamedPipe fails immediately.
+                    let mut avail: u32 = 0;
+                    let ok = PeekNamedPipe(
+                        h,
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                        &mut avail,
+                        ptr::null_mut(),
+                    );
+                    if ok == 0 {
+                        // Pipe is broken/closed or not a valid readable pipe handle
+                        let err = winapi::um::errhandlingapi::GetLastError();
+                        // ERROR_BROKEN_PIPE (109) means writer already wrote and closed — still read buffered bytes!
+                        if err != 109 {
+                            return StdinSource::Interactive;
+                        }
+                    }
+                    let mut buf = Vec::new();
+                    match io::stdin().read_to_end(&mut buf) {
+                        Ok(_) => StdinSource::PipedText(String::from_utf8_lossy(&buf).into_owned()),
+                        Err(_) => StdinSource::Interactive,
+                    }
+                }
+                _ => StdinSource::Interactive,
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // WIN32 MULTI-FORMAT CLIPBOARD ENGINE
@@ -766,6 +832,7 @@ struct Cfg {
     recursive: bool,
     trace: bool,
     help: bool,
+    piped_paths: bool,
     fence: String,
     fmt_override: Option<String>,
     extensions: Vec<String>,
@@ -820,6 +887,7 @@ fn parse() -> Cfg {
                 c.names = false;
                 c.summary = false;
             }
+            "--p" | "--paths" | "-p" => c.piped_paths = true,
             "--r" | "--recursive" | "-r" => c.recursive = true,
             "--t" | "--trace" => c.trace = true,
             "--h" | "--help" => c.help = true,
@@ -859,11 +927,13 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
 
   USAGE
     clipin <path(s)> [flags]
+    <command> | clipin [--append] [--paths]
 
   FLAGS
     --h --help            Show this message
     --t --trace           Debug trace output
     --a --append          Append to clipboard
+    --p --paths           Treat piped stdin lines as file paths to bundle/copy
     --i --image           Force image mode (ignore extension)
     --b --b64             Encode image as Base64 text
     --d --data            Encode image as HTML base64 data URI
@@ -914,7 +984,7 @@ pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
 }
 
 fn main() {
-    let cfg = parse();
+    let mut cfg = parse();
 
     if cfg.cwd {
         let current_dir: PathBuf = env::current_dir().unwrap();
@@ -941,37 +1011,47 @@ fn main() {
     }
 
     // -----------------------------------------------------------------------
-    // PIPED INPUT
+    // PIPED INPUT (cmd | clipin, powershell | clipin, clipin < file.txt)
     // -----------------------------------------------------------------------
-    let mut piped = String::new();
-    let stdin_is_tty = atty::is(atty::Stream::Stdin);
-    if !stdin_is_tty {
-        let _ = io::stdin().read_to_string(&mut piped);
-    }
-    let piped_lines: Vec<&str> = if piped.is_empty() {
-        Vec::new()
-    } else {
-        piped.split('\n').collect()
-    };
+    if let stdin_pipe::StdinSource::PipedText(raw_piped) = stdin_pipe::read_if_piped() {
+        // Normalize CRLF -> LF and strip a single trailing newline emitted by CLI commands
+        let normalized = raw_piped.replace("\r\n", "\n");
+        let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
 
-    if !piped_lines.is_empty() {
-        tr(cfg.trace, "PIPE", &format!("{} line(s)", piped_lines.len()));
-        let mut parts = String::new();
-        let mut lines = 0usize;
-        if cfg.append {
-            let cur = clipboard::get_text().unwrap_or_default();
-            if !cur.is_empty() {
-                lines += cur.split('\n').count();
-                parts.push_str(&cur);
-                parts.push_str("\n\n");
+        if cfg.piped_paths {
+            let lines: Vec<String> = trimmed
+                .lines()
+                .map(|l| l.trim().trim_matches('"').to_string())
+                .filter(|l| !l.is_empty())
+                .collect();
+            tr(cfg.trace, "PIPE-PATHS", &format!("{} path(s)", lines.len()));
+            cfg.paths.extend(lines);
+        } else {
+            let line_count = if trimmed.is_empty() {
+                0
+            } else {
+                trimmed.split('\n').count()
+            };
+            tr(cfg.trace, "PIPE", &format!("{} line(s)", line_count));
+
+            let mut parts = String::new();
+            let mut total_lines = 0usize;
+            if cfg.append {
+                let cur = clipboard::get_text().unwrap_or_default();
+                if !cur.is_empty() {
+                    total_lines += cur.split('\n').count();
+                    parts.push_str(&cur);
+                    if !trimmed.is_empty() {
+                        parts.push_str("\n\n");
+                    }
+                }
             }
-            clipboard::clear();
+            parts.push_str(trimmed);
+            set_text_or_die(&parts);
+            total_lines += line_count;
+            println!("({} line(s)) placed on clipboard.", total_lines);
+            process::exit(0);
         }
-        parts.push_str(&piped_lines.join("\n"));
-        set_text_or_die(&parts);
-        lines += piped_lines.len();
-        println!("({} line(s)) placed on clipboard.", lines);
-        process::exit(0);
     }
 
     if cfg.paths.is_empty() {
