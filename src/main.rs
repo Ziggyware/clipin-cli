@@ -634,6 +634,7 @@ mod pathutil {
 mod bundle {
     use crate::imgutil;
     use std::fs;
+    use std::io::{self, Read as _};
     use std::path::Path;
 
     #[inline]
@@ -653,6 +654,17 @@ mod bundle {
         max_run
     }
 
+    fn read_file_text(path: &str, max_bytes: Option<usize>) -> io::Result<String> {
+        match max_bytes {
+            None => fs::read_to_string(path),
+            Some(limit) => {
+                let mut buf = Vec::new();
+                fs::File::open(path)?.take(limit as u64).read_to_end(&mut buf)?;
+                Ok(String::from_utf8_lossy(&buf).into_owned())
+            }
+        }
+    }
+
     pub fn stream_llm_bundle(
         out: &mut String,
         files: &[String],
@@ -660,6 +672,7 @@ mod bundle {
         base_fence: &str,
         is_default_fence: bool,
         trace: bool,
+        max_bytes: Option<usize>,
     ) {
         let mut emitted = 0usize;
 
@@ -678,14 +691,16 @@ mod bundle {
                         out.push('\n');
                         out.push_str(fence);
                         out.push_str("base64\n");
-                        imgutil::push_base64(out, &raw);
+                        let slice_end =
+                            max_bytes.map_or(raw.len(), |limit| raw.len().min(limit));
+                        imgutil::push_base64(out, &raw[..slice_end]);
                         out.push('\n');
                         out.push_str(fence);
                     }
                     Err(e) => crate::tr(trace, "SKIP", &format!("{}: {}", f, e)),
                 }
             } else {
-                match fs::read_to_string(f) {
+                match read_file_text(f, max_bytes) {
                     Ok(content) => {
                         if emitted > 0 {
                             out.push_str("\n\n");
@@ -747,6 +762,7 @@ struct Cfg {
     as_llm: bool,
     raw: bool,
     names: bool,
+    summary: bool,
     recursive: bool,
     trace: bool,
     help: bool,
@@ -774,24 +790,35 @@ fn parse() -> Cfg {
                 c.as_llm = false;
                 c.raw = false;
                 c.names = false;
+                c.summary = false;
             }
             "--raw" => {
                 c.raw = true;
                 c.as_llm = false;
                 c.as_filedrop = false;
                 c.names = false;
+                c.summary = false;
             }
             "--names" => {
                 c.names = true;
                 c.as_llm = false;
                 c.raw = false;
                 c.as_filedrop = false;
+                c.summary = false;
+            }
+            "--summary" => {
+                c.summary = true;
+                c.as_llm = true;
+                c.raw = false;
+                c.as_filedrop = false;
+                c.names = false;
             }
             "--l" | "--llm" | "--tx" | "--text" => {
                 c.as_llm = true;
                 c.raw = false;
                 c.as_filedrop = false;
                 c.names = false;
+                c.summary = false;
             }
             "--r" | "--recursive" | "-r" => c.recursive = true,
             "--t" | "--trace" => c.trace = true,
@@ -843,6 +870,7 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --f --file / --files  Copy as Explorer file-drop only
     --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
     --names               Copy only file name(s), one per line (text only)
+    --summary             LLM bundle with only the first 128 bytes of each file
     --raw                 Use raw text mode (unfenced file contents) + file-drop
     --r --recursive       Recursive directory expansion
     -e=.., --ext=..       Filter by multiple extensions (comma-separated, e.g., -e=rs,toml)
@@ -1032,6 +1060,9 @@ fn main() {
             out.push_str(&clip_seed);
             out.push('\n');
         }
+        if cfg.summary {
+            out.push_str("This is only the first 128 bytes of the file contents\n\n");
+        }
         bundle::stream_llm_bundle(
             &mut out,
             &files,
@@ -1039,10 +1070,18 @@ fn main() {
             &cfg.fence,
             is_default,
             cfg.trace,
+            if cfg.summary { Some(128) } else { None },
         );
         let trimmed = out.trim_end_matches(['\r', '\n']);
         set_text_and_files_or_die(trimmed, &drop_files);
-        println!("LLM bundle ({} file(s)) placed on clipboard.", count);
+        if cfg.summary {
+            println!(
+                "Summary bundle (first 128 bytes, {} file(s)) placed on clipboard.",
+                count
+            );
+        } else {
+            println!("LLM bundle ({} file(s)) placed on clipboard.", count);
+        }
         process::exit(0);
     }
 
