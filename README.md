@@ -104,6 +104,7 @@ Get-Content changelog.txt | clipin --append
 - **Append semantics.** `--append` *prepends* existing clipboard content ahead of the new payload — deliberately preserving the original PowerShell script's ordering logic.
 - **Encoding.** Text is decoded from its real encoding (BOM-aware UTF-8/UTF-16/UTF-32, strict UTF-8, then Windows-1252) and stored on the clipboard as `CF_UNICODETEXT` (UTF-16LE). Piped stdin is decoded the same way.
 - **PDF / binary.** PDFs and other binary files are never decoded as text: in the LLM bundle and `--raw` they are embedded as Base64 (plus the `CF_HDROP` file-drop), `--b64`/`--data` work on them (`application/pdf`), and with no encoding flag they copy as a file-drop.
+- **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256), each text file carries a capped symbol index, identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
 - **OneDrive.** Files On-Demand placeholders (cloud-only files) are hydrated/downloaded before reading, `%OneDrive%`-style variables and `~` in paths are expanded, and a download failure names OneDrive instead of failing silently.
 
 ## Compatibility

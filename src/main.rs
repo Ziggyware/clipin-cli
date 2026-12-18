@@ -891,6 +891,141 @@ mod pathutil {
 }
 
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe, secret scrubbing,
+// token estimate/budget, symbol index, explicit omissions.
+// ---------------------------------------------------------------------------
+mod llmfmt {
+    use std::collections::HashSet;
+
+    pub fn est_tokens(text: &str) -> usize {
+        // Rough GPT-style estimate: ~4 chars/token, words as a floor.
+        let by_chars = text.chars().count().div_ceil(4);
+        let by_words = text.split_whitespace().count() * 4 / 3;
+        by_chars.max(by_words)
+    }
+
+    pub fn sha256_hex(data: &[u8]) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+            0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+            0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+            0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+            0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+            0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+            0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+            0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+            0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64) * 8;
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 { msg.push(0); }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([chunk[i*4], chunk[i*4+1], chunk[i*4+2], chunk[i*4+3]]);
+            }
+            for i in 16..64 {
+                let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+                let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+                w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+                (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g; g = f; f = e; e = d.wrapping_add(t1);
+                d = c; c = b; b = a; a = t1.wrapping_add(t2);
+            }
+            for (i, v) in [a, b, c, d, e, f, g, hh].iter().enumerate() {
+                h[i] = h[i].wrapping_add(*v);
+            }
+        }
+        h.iter().map(|x| format!("{:08x}", x)).collect()
+    }
+
+    /// Redact common secret shapes. Returns (text, redaction count).
+    pub fn scrub_secrets(text: &str) -> (String, usize) {
+        let mut count = 0usize;
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let lower = line.to_ascii_lowercase();
+            let mut redacted: Option<String> = None;
+            for marker in ["sk-", "ghp_", "github_pat_", "akia", "xoxb-", "xoxp-",
+                           "bearer ", "api_key", "api-key", "apikey", "password",
+                           "passwd", "secret", "private_key", "-----begin"] {
+                if let Some(pos) = lower.find(marker) {
+                    // Only scrub when a plausible value follows.
+                    let tail = &line[pos + marker.len()..];
+                    let value: String = tail.chars()
+                        .skip_while(|c| matches!(c, ' ' | '=' | ':' | '"' | '\''))
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
+                        .collect();
+                    if value.len() >= 8 {
+                        let keep = pos + marker.len();
+                        redacted = Some(format!("{}[REDACTED]\n", &line[..keep]));
+                        count += 1;
+                        break;
+                    }
+                }
+            }
+            out.push_str(redacted.as_deref().unwrap_or(line));
+        }
+        (out, count)
+    }
+
+    pub fn is_generated(path: &str) -> bool {
+        let name = std::path::Path::new(path)
+            .file_name().and_then(|n| n.to_str()).unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(name.as_str(),
+            "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml"
+            | "composer.lock" | "poetry.lock" | "gemfile.lock" | "go.sum")
+            || name.ends_with(".min.js") || name.ends_with(".min.css")
+            || name.ends_with(".map")
+    }
+
+    /// Cheap symbol index: declaration lines, capped.
+    pub fn symbols(text: &str, cap: usize) -> Vec<String> {
+        const KEYS: &[&str] = &[
+            "fn ", "pub fn ", "class ", "struct ", "enum ", "interface ",
+            "function ", "def ", "impl ", "trait ", "type ", "const fn ",
+            "public ", "private ", "protected ", "async fn ",
+        ];
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let t = line.trim_start();
+            if KEYS.iter().any(|k| t.starts_with(k)) {
+                let sig: String = t.chars().take(100).collect();
+                if seen.insert(sig.clone()) {
+                    out.push(sig);
+                    if out.len() >= cap { break; }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn with_line_numbers(text: &str) -> String {
+        let width = text.lines().count().to_string().len();
+        text.lines().enumerate()
+            .map(|(i, l)| format!("{:>width$} | {}", i + 1, l, width = width))
+            .collect::<Vec<_>>().join("\n")
+    }
+}
+
 mod bundle {
     use crate::imgutil;
     use std::fs;
@@ -927,6 +1062,13 @@ mod bundle {
         Ok(crate::textutil::decode_bytes(&bytes))
     }
 
+    pub struct BundleOpts {
+        pub line_numbers: bool,
+        pub manifest: bool,
+        pub max_tokens: Option<usize>,
+        pub redact: bool,
+    }
+
     pub fn stream_llm_bundle(
         out: &mut String,
         files: &[String],
@@ -935,11 +1077,40 @@ mod bundle {
         is_default_fence: bool,
         trace: bool,
         max_bytes: Option<usize>,
+        opts: &BundleOpts,
     ) {
         let mut emitted = 0usize;
+        let mut omitted: Vec<String> = Vec::new();
+        let mut seen_hashes: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut manifest_rows: Vec<String> = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut redactions = 0usize;
+        // Body is built separately so the manifest can head the bundle.
+        let mut body = String::new();
+        let real_out = out;
+        let out = &mut body;
 
         for f in files {
             let name = crate::get_relative_name(f, current_dir);
+            if files.len() > 1 && crate::llmfmt::is_generated(f) {
+                omitted.push(format!("{} (generated/lockfile, collapsed)", name));
+                continue;
+            }
+            if let Ok(raw) = fs::read(f) {
+                let hash = crate::llmfmt::sha256_hex(&raw);
+                if let Some(first) = seen_hashes.get(&hash) {
+                    omitted.push(format!("{} (identical to {})", name, first));
+                    continue;
+                }
+                seen_hashes.insert(hash, name.clone());
+            }
+            if let Some(budget) = opts.max_tokens {
+                if crate::llmfmt::est_tokens(out) >= budget {
+                    omitted.push(format!("{} (token budget {} reached)", name, budget));
+                    continue;
+                }
+            }
 
             let head: Vec<u8> = fs::File::open(f)
                 .and_then(|fh| {
@@ -992,8 +1163,28 @@ mod bundle {
                             0
                         };
 
+                        let (content, n_redacted) = if opts.redact {
+                            crate::llmfmt::scrub_secrets(&content)
+                        } else {
+                            (content, 0)
+                        };
+                        redactions += n_redacted;
+                        let lines = content.lines().count();
+                        total_bytes += content.len();
+                        manifest_rows.push(format!(
+                            "- {} ({}, {} lines, {} bytes, ~{} tokens, sha256:{})",
+                            name, ext, lines, content.len(),
+                            crate::llmfmt::est_tokens(&content),
+                            &crate::llmfmt::sha256_hex(content.as_bytes())[..12]
+                        ));
                         out.push_str(&name);
                         out.push('\n');
+                        let syms = crate::llmfmt::symbols(&content, 30);
+                        if !syms.is_empty() {
+                            out.push_str("symbols: ");
+                            out.push_str(&syms.join(" | "));
+                            out.push('\n');
+                        }
                         if is_default_fence {
                             for _ in 0..fence_len {
                                 out.push('`');
@@ -1005,7 +1196,12 @@ mod bundle {
                             out.push(ch.to_ascii_lowercase());
                         }
                         out.push('\n');
-                        out.push_str(&content);
+                        if opts.line_numbers {
+                            out.push_str(&crate::llmfmt::with_line_numbers(&content));
+                            out.push('\n');
+                        } else {
+                            out.push_str(&content);
+                        }
                         if !content.is_empty() && !content.ends_with('\n') {
                             out.push('\n');
                         }
@@ -1017,10 +1213,41 @@ mod bundle {
                             out.push_str(base_fence);
                         }
                     }
-                    Err(e) => crate::tr(trace, "SKIP", &format!("{}: {}", f, e)),
+                    Err(e) => {
+                        omitted.push(format!("{} ({})", name, e));
+                        crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
+                    }
                 }
             }
         }
+        let body = std::mem::take(out);
+        let mut final_out = String::new();
+        if opts.manifest {
+            final_out.push_str("# clipin bundle\n");
+            final_out.push_str(&format!(
+                "files: {} included, {} omitted | {} bytes | ~{} tokens{}\n",
+                emitted, omitted.len(), total_bytes,
+                crate::llmfmt::est_tokens(&body),
+                if redactions > 0 {
+                    format!(" | {} secret(s) redacted", redactions)
+                } else { String::new() }
+            ));
+            for row in &manifest_rows {
+                final_out.push_str(row);
+                final_out.push('\n');
+            }
+            final_out.push('\n');
+        }
+        final_out.push_str(&body);
+        if !omitted.is_empty() {
+            final_out.push_str("\n\n## omitted\n");
+            for o in &omitted {
+                final_out.push_str("- ");
+                final_out.push_str(o);
+                final_out.push('\n');
+            }
+        }
+        real_out.push_str(&final_out);
     }
 }
 
@@ -1043,6 +1270,10 @@ struct Cfg {
     fence: String,
     fmt_override: Option<String>,
     extensions: Vec<String>,
+    line_numbers: bool,
+    no_manifest: bool,
+    no_redact: bool,
+    max_tokens: Option<usize>,
     paths: Vec<String>,
     cwd: bool,
 }
@@ -1099,6 +1330,15 @@ fn parse() -> Cfg {
             "--t" | "--trace" => c.trace = true,
             "--h" | "--help" => c.help = true,
             "--cwd" => c.cwd = true,
+            "--lines" => c.line_numbers = true,
+            "--no-manifest" => c.no_manifest = true,
+            "--no-redact" => c.no_redact = true,
+            s if s.starts_with("--max-tokens=") => {
+                c.max_tokens = s[13..].parse().ok();
+            }
+            s if s.starts_with("--max-tokens:") => {
+                c.max_tokens = s[13..].parse().ok();
+            }
             s if s.starts_with("--fence:") => c.fence = s[8..].to_string(),
             s if s.starts_with("--ext=") => {
                 c.extensions.extend(
@@ -1156,6 +1396,10 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
                             (png | jpg | bmp | gif | tif) — label only, does
                             not re-encode pixel data
     --fence:<chars>       Fence marker series (default: 3 backticks)
+    --lines               Number lines inside each fenced block
+    --no-manifest         Omit the bundle manifest header
+    --no-redact           Do not scrub secrets from the bundle
+    --max-tokens=<n>      Stop adding files once ~n tokens are bundled
     ![path]               Exclude path or glob pattern (e.g., !obj\)
 "#;
 
@@ -1358,6 +1602,12 @@ fn main() {
             is_default,
             cfg.trace,
             if cfg.summary { Some(128) } else { None },
+            &bundle::BundleOpts {
+                line_numbers: cfg.line_numbers,
+                manifest: !cfg.no_manifest,
+                max_tokens: cfg.max_tokens,
+                redact: !cfg.no_redact,
+            },
         );
         let trimmed = out.trim_end_matches(['\r', '\n']);
         set_text_and_files_or_die(trimmed, &drop_files);
