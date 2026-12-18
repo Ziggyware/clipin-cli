@@ -3,7 +3,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
@@ -37,7 +37,7 @@ mod stdin_pipe {
                 FILE_TYPE_DISK => {
                     let mut buf = Vec::new();
                     if io::stdin().read_to_end(&mut buf).is_ok() {
-                        StdinSource::PipedText(String::from_utf8_lossy(&buf).into_owned())
+                        StdinSource::PipedText(crate::textutil::decode_bytes(&buf))
                     } else {
                         StdinSource::Interactive
                     }
@@ -64,7 +64,7 @@ mod stdin_pipe {
                     }
                     let mut buf = Vec::new();
                     match io::stdin().read_to_end(&mut buf) {
-                        Ok(_) => StdinSource::PipedText(String::from_utf8_lossy(&buf).into_owned()),
+                        Ok(_) => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
                         Err(_) => StdinSource::Interactive,
                     }
                 }
@@ -356,6 +356,197 @@ mod clipboard {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// TEXT DECODING — clipboard text is CF_UNICODETEXT (UTF-16LE); decode the
+// source file from its real encoding instead of assuming UTF-8.
+// ---------------------------------------------------------------------------
+mod textutil {
+    /// Decode bytes: BOM-aware (UTF-8 / UTF-16LE / UTF-16BE / UTF-32LE/BE),
+    /// else strict UTF-8, else Windows-1252 (legacy ANSI files).
+    pub fn decode_bytes(bytes: &[u8]) -> String {
+        if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            return String::from_utf8_lossy(&bytes[3..]).into_owned();
+        }
+        if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) {
+            return decode_utf32(&bytes[4..], true);
+        }
+        if bytes.starts_with(&[0x00, 0x00, 0xFE, 0xFF]) {
+            return decode_utf32(&bytes[4..], false);
+        }
+        if bytes.starts_with(&[0xFF, 0xFE]) {
+            return decode_utf16(&bytes[2..], true);
+        }
+        if bytes.starts_with(&[0xFE, 0xFF]) {
+            return decode_utf16(&bytes[2..], false);
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(t) => t.to_string(),
+            Err(_) => bytes.iter().map(|&b| cp1252_char(b)).collect(),
+        }
+    }
+
+    fn decode_utf16(bytes: &[u8], little_endian: bool) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| {
+                if little_endian {
+                    u16::from_le_bytes([c[0], c[1]])
+                } else {
+                    u16::from_be_bytes([c[0], c[1]])
+                }
+            })
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    fn decode_utf32(bytes: &[u8], little_endian: bool) -> String {
+        bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let n = if little_endian {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                char::from_u32(n).unwrap_or('\u{FFFD}')
+            })
+            .collect()
+    }
+
+    fn cp1252_char(b: u8) -> char {
+        // 0x80..=0x9F differ from Latin-1; the rest map straight through.
+        const HIGH: [char; 32] = [
+            '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}',
+            '\u{2020}', '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}',
+            '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}', '\u{0090}', '\u{2018}',
+            '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+            '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}',
+            '\u{017E}', '\u{0178}',
+        ];
+        if (0x80..=0x9F).contains(&b) {
+            HIGH[(b - 0x80) as usize]
+        } else {
+            b as char
+        }
+    }
+
+    /// True for PDFs and other binary content (extension or magic bytes),
+    /// which must never be decoded as text.
+    pub fn is_binary_file(path: &str, head: &[u8]) -> bool {
+        if head.starts_with(b"%PDF-") {
+            return true;
+        }
+        let ext = std::path::Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("");
+        const BINARY_EXT: &[&str] = &[
+            "pdf", "zip", "7z", "rar", "exe", "dll", "bin", "dat", "mp3", "mp4",
+            "wav", "docx", "xlsx", "pptx", "odt", "ods", "odp",
+        ];
+        if BINARY_EXT.iter().any(|x| ext.eq_ignore_ascii_case(x)) {
+            return true;
+        }
+        // NUL in the first block (and not a UTF-16/32 BOM) means binary.
+        let bom = head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]);
+        !bom && head.iter().take(8192).any(|&b| b == 0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ONEDRIVE — Files On-Demand placeholders: hydrate before reading so a
+// cloud-only file does not fail, read as empty, or stall the bundle.
+// ---------------------------------------------------------------------------
+mod onedrive {
+    use std::fs;
+    use std::io::Read as _;
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+
+    pub fn is_placeholder(path: &str) -> bool {
+        match fs::metadata(path) {
+            Ok(m) => {
+                let a = m.file_attributes();
+                a & (FILE_ATTRIBUTE_OFFLINE
+                    | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+                    != 0
+                    || (a & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                        && a & FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS != 0)
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Force OneDrive to download a placeholder by reading it end to end.
+    /// No-op for ordinary local files. Errors name OneDrive so the user
+    /// knows to start/sign in to it instead of seeing a bare IO error.
+    pub fn hydrate(path: &str) -> std::io::Result<()> {
+        if !is_placeholder(path) {
+            return Ok(());
+        }
+        let mut f = fs::File::open(path).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "{} is a OneDrive cloud-only file and could not be downloaded \
+                     (is OneDrive running and signed in?): {}",
+                    path, e
+                ),
+            )
+        })?;
+        let mut buf = [0u8; 65536];
+        loop {
+            if f.read(&mut buf)? == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Expand %OneDrive% / %USERPROFILE% style variables and a leading ~.
+    pub fn expand_env(pattern: &str) -> String {
+        let mut out = String::with_capacity(pattern.len());
+        let mut rest = pattern;
+        while let Some(start) = rest.find('%') {
+            out.push_str(&rest[..start]);
+            let after = &rest[start + 1..];
+            match after.find('%') {
+                Some(end) if end > 0 => {
+                    let name = &after[..end];
+                    match std::env::var(name) {
+                        Ok(v) => out.push_str(&v),
+                        Err(_) => {
+                            out.push('%');
+                            out.push_str(name);
+                            out.push('%');
+                        }
+                    }
+                    rest = &after[end + 1..];
+                }
+                _ => {
+                    out.push('%');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        if let Some(stripped) = out.strip_prefix('~') {
+            if stripped.is_empty() || stripped.starts_with('\\') || stripped.starts_with('/') {
+                if let Ok(home) = std::env::var("USERPROFILE") {
+                    return format!("{}{}", home, stripped);
+                }
+            }
+        }
+        out
+    }
+}
+
 // ---------------------------------------------------------------------------
 mod imgutil {
     use std::path::Path;
@@ -381,7 +572,9 @@ mod imgutil {
                 .and_then(|e| e.to_str())
                 .unwrap_or("")
         });
-        if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        if ext.eq_ignore_ascii_case("pdf") {
+            "application/pdf"
+        } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
             "image/jpeg"
         } else if ext.eq_ignore_ascii_case("bmp") {
             "image/bmp"
@@ -531,7 +724,8 @@ mod pathutil {
         let mut excludes_glob = Vec::new();
         let mut explicit_includes = Vec::new();
 
-        for p in patterns {
+        let patterns: Vec<String> = patterns.iter().map(|p| crate::onedrive::expand_env(p)).collect();
+        for p in &patterns {
             if let Some(stripped) = p.strip_prefix('!') {
                 let norm = stripped.replace('\\', "/");
                 if let Ok(pat) = glob::Pattern::new(&norm) {
@@ -721,14 +915,16 @@ mod bundle {
     }
 
     fn read_file_text(path: &str, max_bytes: Option<usize>) -> io::Result<String> {
-        match max_bytes {
-            None => fs::read_to_string(path),
+        crate::onedrive::hydrate(path)?;
+        let bytes = match max_bytes {
+            None => fs::read(path)?,
             Some(limit) => {
                 let mut buf = Vec::new();
                 fs::File::open(path)?.take(limit as u64).read_to_end(&mut buf)?;
-                Ok(String::from_utf8_lossy(&buf).into_owned())
+                buf
             }
-        }
+        };
+        Ok(crate::textutil::decode_bytes(&bytes))
     }
 
     pub fn stream_llm_bundle(
@@ -745,7 +941,18 @@ mod bundle {
         for f in files {
             let name = crate::get_relative_name(f, current_dir);
 
-            if imgutil::is_image(f) {
+            let head: Vec<u8> = fs::File::open(f)
+                .and_then(|fh| {
+                    let mut b = Vec::new();
+                    fh.take(8192).read_to_end(&mut b)?;
+                    Ok(b)
+                })
+                .unwrap_or_default();
+            if imgutil::is_image(f) || crate::textutil::is_binary_file(f, &head) {
+                if let Err(e) = crate::onedrive::hydrate(f) {
+                    crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
+                    continue;
+                }
                 match fs::read(f) {
                     Ok(raw) => {
                         if emitted > 0 {
@@ -935,8 +1142,8 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --a --append          Append to clipboard
     --p --paths           Treat piped stdin lines as file paths to bundle/copy
     --i --image           Force image mode (ignore extension)
-    --b --b64             Encode image as Base64 text
-    --d --data            Encode image as HTML base64 data URI
+    --b --b64             Encode image/PDF as Base64 text
+    --d --data            Encode image/PDF as HTML base64 data URI
     --f --file / --files  Copy as Explorer file-drop only
     --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
     --names               Copy only file name(s), one per line (text only)
@@ -1174,7 +1381,19 @@ fn main() {
             buf.push(clip_seed.clone());
         }
         for f in &files {
-            match fs::read_to_string(f) {
+            if let Err(e) = onedrive::hydrate(f) {
+                tr(cfg.trace, "RAW", &format!("{}: {}", f, e));
+                continue;
+            }
+            let head = fs::read(f).unwrap_or_default();
+            if textutil::is_binary_file(f, &head) {
+                // PDFs/binary: Base64 text + CF_HDROP, never decoded as text.
+                let mut b64 = String::new();
+                imgutil::push_base64(&mut b64, &head);
+                buf.push(b64);
+                continue;
+            }
+            match Ok::<String, io::Error>(textutil::decode_bytes(&head)) {
                 Ok(content) => {
                     tr(cfg.trace, "RAW", &format!("{} chars from {}", content.len(), f));
                     if !content.is_empty() {
@@ -1210,6 +1429,10 @@ fn main() {
             process::exit(1);
         }
     };
+    if let Err(e) = onedrive::hydrate(&file) {
+        eprintln!("Error: {}", e);
+        process::exit(1);
+    }
     let data = match fs::read(&file) {
         Ok(d) => d,
         Err(e) => {
@@ -1226,7 +1449,7 @@ fn main() {
         }
         imgutil::push_base64(&mut out, &data);
         set_text_and_files_or_die(&out, &drop_files);
-        println!("Image placed on clipboard as Base64.");
+        println!("File placed on clipboard as Base64.");
         process::exit(0);
     }
 
@@ -1242,7 +1465,17 @@ fn main() {
         out.push_str(";base64,");
         imgutil::push_base64(&mut out, &data);
         set_text_and_files_or_die(&out, &drop_files);
-        println!("Image placed on clipboard as HTML Base64 data URI.");
+        println!("File placed on clipboard as HTML Base64 data URI.");
+        process::exit(0);
+    }
+
+    if textutil::is_binary_file(&file, &data) && !imgutil::is_image(&file) {
+        // PDF/binary with no encoding flag: file-drop only.
+        if let Err(e) = clipboard::set_file_drop(&drop_files) {
+            eprintln!("Error: {}", e);
+            process::exit(1);
+        }
+        println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
         process::exit(0);
     }
 
@@ -1261,5 +1494,32 @@ fn main() {
             eprintln!("Error: raw-image clipboard requires PowerShell fallback (unavailable).");
             process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::textutil::{decode_bytes, is_binary_file};
+
+    #[test]
+    fn decodes_utf16le_bom() {
+        let mut b = vec![0xFF, 0xFE];
+        for u in "héllo".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_bytes(&b), "héllo");
+    }
+
+    #[test]
+    fn decodes_utf8_bom_and_cp1252() {
+        assert_eq!(decode_bytes(&[0xEF, 0xBB, 0xBF, b'a']), "a");
+        assert_eq!(decode_bytes(&[0x93, b'x', 0x94]), "\u{201C}x\u{201D}");
+    }
+
+    #[test]
+    fn pdf_is_binary() {
+        assert!(is_binary_file("a.pdf", b"%PDF-1.7"));
+        assert!(is_binary_file("a.bin", b"%PDF-1.7"));
+        assert!(!is_binary_file("a.txt", "héllo".as_bytes()));
     }
 }

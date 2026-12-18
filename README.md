@@ -102,7 +102,9 @@ Get-Content changelog.txt | clipin --append
 - **Extension Filtering.** The `-e=` flag supports comma-separated lists and automatically strips leading dots (e.g., `-e=.rs,toml` and `-e=rs,toml` are identical). It applies to both literal files and recursive directory walks.
 - **Multi-file auto-promotion.** If you opt *out* of LLM mode (e.g., using `--raw`) but pass multiple file paths without `--append`, `clipin` will automatically promote the operation to an Explorer file-drop to prevent data loss or mangling.
 - **Append semantics.** `--append` *prepends* existing clipboard content ahead of the new payload — deliberately preserving the original PowerShell script's ordering logic.
-- **Encoding.** Text files are read as UTF-8. Files in other encodings may not round-trip cleanly into the clipboard text buffer.
+- **Encoding.** Text is decoded from its real encoding (BOM-aware UTF-8/UTF-16/UTF-32, strict UTF-8, then Windows-1252) and stored on the clipboard as `CF_UNICODETEXT` (UTF-16LE). Piped stdin is decoded the same way.
+- **PDF / binary.** PDFs and other binary files are never decoded as text: in the LLM bundle and `--raw` they are embedded as Base64 (plus the `CF_HDROP` file-drop), `--b64`/`--data` work on them (`application/pdf`), and with no encoding flag they copy as a file-drop.
+- **OneDrive.** Files On-Demand placeholders (cloud-only files) are hydrated/downloaded before reading, `%OneDrive%`-style variables and `~` in paths are expanded, and a download failure names OneDrive instead of failing silently.
 
 ## Compatibility
 
