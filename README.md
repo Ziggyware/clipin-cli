@@ -85,7 +85,7 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `--sort=name\|size\|mtime` | | Order files (default: name) |
 | `--reverse` | | Reverse file order |
 | `--no-dedupe` | | Keep identical files instead of listing them as duplicates |
-| `--symbols` | | Output only each file's declarations (detail `sigs`), with no file contents |
+| `--symbols` | | Output only each file's declarations (detail `sigs`), with no file contents. Declarations inside function bodies are left out; `#[cfg(...)]` and `#[test]` variants are tagged, e.g. `[cfg(windows)]` |
 | `--symbols=<level>` / `--symbol-detail=<level>` | | Detail: `names` (name and line), `sigs` (signature and line, default), `full` (adds doc summary and line span) |
 | `--symbol-max=<n>` | | Max symbols per file (default 200) |
 | `--symbol-kinds=<k,...>` | | Only these kinds, e.g. `fn,struct`; `def` and `func` count as `fn` |

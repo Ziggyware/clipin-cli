@@ -1355,6 +1355,8 @@ mod llmfmt {
         pub end: usize,
         pub depth: usize,
         pub doc: Option<String>,
+        /// Meaningful attributes such as `cfg(windows)` or `test`, comma-joined.
+        pub attrs: String,
     }
 
     const KEYWORDS: &[(&str, &str)] = &[
@@ -1554,30 +1556,64 @@ mod llmfmt {
         found
     }
 
+    /// Keep only attributes that change what a declaration means: `cfg(...)` and `test`.
+    fn attr_tag(trimmed: &str) -> Option<String> {
+        let body = trimmed
+            .strip_prefix("#[")
+            .or_else(|| trimmed.strip_prefix("#!["))?;
+        let body = body.rfind(']').map(|i| &body[..i]).unwrap_or(body).trim();
+        if body == "test" || body.starts_with("cfg(") {
+            Some(body.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn extract_symbols(text: &str, ext: &str) -> Vec<Sym> {
         let lines: Vec<&str> = text.lines().collect();
         let python = ext.eq_ignore_ascii_case("py");
         let mut out = Vec::new();
         let mut depth = 0usize;
+        // Line spans (1-based, inclusive) of function bodies. Declarations inside
+        // them are locals, not part of the file's index, so they are skipped.
+        let mut bodies: Vec<(usize, usize)> = Vec::new();
+        // Attributes waiting for the declaration they belong to.
+        let mut attrs: Vec<String> = Vec::new();
         for (i, raw) in lines.iter().enumerate() {
             let trimmed = raw.trim_start();
             let indent = raw.len() - trimmed.len();
             let cur_depth = if python { indent / 4 } else { depth };
-            if let Some((kind, name)) = decl_kind_name(trimmed) {
-                let end = if python {
-                    python_end(&lines, i, indent)
-                } else {
-                    brace_end(&lines, i)
-                };
-                out.push(Sym {
-                    kind,
-                    name,
-                    sig: signature(trimmed),
-                    line: i + 1,
-                    end,
-                    depth: cur_depth.min(8),
-                    doc: doc_above(&lines, i),
-                });
+            let line_no = i + 1;
+            if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+                if let Some(tag) = attr_tag(trimmed) {
+                    attrs.push(tag);
+                }
+            } else if let Some((kind, name)) = decl_kind_name(trimmed) {
+                let inside = bodies.iter().any(|&(s, e)| line_no > s && line_no <= e);
+                if !inside {
+                    let end = if python {
+                        python_end(&lines, i, indent)
+                    } else {
+                        brace_end(&lines, i)
+                    };
+                    // A bodyless one-line declaration (`fn f();`) has no span to hide.
+                    if kind == "fn" && end > line_no {
+                        bodies.push((line_no, end));
+                    }
+                    out.push(Sym {
+                        kind,
+                        name,
+                        sig: signature(trimmed),
+                        line: line_no,
+                        end,
+                        depth: cur_depth.min(8),
+                        doc: doc_above(&lines, i),
+                        attrs: attrs.join(", "),
+                    });
+                }
+                attrs.clear();
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                attrs.clear();
             }
             if !python {
                 let (o, c) = brace_net(raw);
@@ -1589,6 +1625,7 @@ mod llmfmt {
 
     /// Render symbols at a detail level: 1 = names, 2 = signatures, 3 = full
     /// (adds doc summary and line span). Returns (text, matching count).
+    /// Output is an outline: nesting is shown by indenting the whole row.
     pub fn render_symbols(syms: &[Sym], level: u8, max: usize, kinds: &[String]) -> (String, usize) {
         let picked: Vec<&Sym> = syms
             .iter()
@@ -1601,21 +1638,43 @@ mod llmfmt {
         }
         let lw = shown.iter().map(|s| s.line.to_string().len()).max().unwrap_or(1);
         let kw = shown.iter().map(|s| s.kind.len()).max().unwrap_or(2);
+        // Columns before the text of a row: "  L" + line number + "  ".
+        let pad = " ".repeat(lw + 5);
         let mut out = String::new();
+
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for s in &picked {
+            match counts.iter().position(|c| c.0 == s.kind) {
+                Some(i) => counts[i].1 += 1,
+                None => counts.push((s.kind, 1)),
+            }
+        }
+        let summary: Vec<String> = counts.iter().map(|(k, n)| format!("{} {}", k, n)).collect();
+        out.push_str(&format!("  by kind: {}\n", summary.join(", ")));
+
         for s in shown {
             let ind = "  ".repeat(s.depth);
-            let ln = format!("L{:>w$}", s.line, w = lw);
-            if level <= 1 {
-                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.name, kw = kw));
+            let tag = if s.attrs.is_empty() {
+                String::new()
             } else {
-                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.sig, kw = kw));
+                format!("  [{}]", s.attrs)
+            };
+            if level <= 1 {
+                out.push_str(&format!(
+                    "  L{:>w$}  {}{:<kw$} {}{}\n",
+                    s.line, ind, s.kind, s.name, tag, w = lw, kw = kw
+                ));
+            } else {
+                out.push_str(&format!("  L{:>w$}  {}{}{}\n", s.line, ind, s.sig, tag, w = lw));
                 if level >= 3 {
                     if let Some(d) = &s.doc {
-                        out.push_str(&format!("        doc: {}\n", d));
+                        out.push_str(&format!("{}{}  doc: {}\n", pad, ind, d));
                     }
                     let n = s.end - s.line + 1;
                     out.push_str(&format!(
-                        "        lines {}-{} ({} line{})\n",
+                        "{}{}  lines {}-{} ({} line{})\n",
+                        pad,
+                        ind,
                         s.line,
                         s.end,
                         n,
@@ -3103,7 +3162,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::llmfmt::{est_tokens, extract_symbols, is_generated, is_lockfile, scrub_secrets, with_line_numbers};
+    use super::llmfmt::{
+        est_tokens, extract_symbols, is_generated, is_lockfile, render_symbols, scrub_secrets,
+        with_line_numbers,
+    };
     use super::textutil::{decode_bytes, is_binary_file};
     use super::{format_bytes, parse_size};
 
@@ -3192,16 +3254,47 @@ mod tests {
     fn symbols_extract_kind_name_and_nesting() {
         let text = "pub fn main() {\n    fn inner() {}\n}\nstruct Foo;\n";
         let syms = extract_symbols(text, "rs");
-        assert_eq!(syms.len(), 3);
+        // `inner` is local to `main`, so it is not an index entry.
+        assert_eq!(syms.len(), 2);
         assert_eq!(syms[0].kind, "fn");
         assert_eq!(syms[0].name, "main");
         assert_eq!(syms[0].line, 1);
         assert_eq!(syms[0].end, 3);
-        assert_eq!(syms[1].name, "inner");
-        assert_eq!(syms[1].depth, 1);
-        assert_eq!(syms[2].kind, "struct");
-        assert_eq!(syms[2].name, "Foo");
-        assert_eq!(syms[2].end, 4);
+        assert_eq!(syms[1].kind, "struct");
+        assert_eq!(syms[1].name, "Foo");
+        assert_eq!(syms[1].end, 4);
+    }
+
+    #[test]
+    fn symbols_skip_locals_and_tag_cfg_variants() {
+        let text = "#[cfg(windows)]\nmod clip {\n    pub fn set() {\n        const LOCAL: u8 = 1;\n        fn helper() {}\n    }\n}\n#[cfg(not(windows))]\nmod clip {\n    pub fn set() {}\n}\n";
+        let syms = extract_symbols(text, "rs");
+        let got: Vec<(&str, &str, usize, &str)> = syms
+            .iter()
+            .map(|s| (s.kind, s.name.as_str(), s.depth, s.attrs.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("mod", "clip", 0, "cfg(windows)"),
+                ("fn", "set", 1, ""),
+                ("mod", "clip", 0, "cfg(not(windows))"),
+                ("fn", "set", 1, ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbols_render_as_outline() {
+        let text = "pub struct A;\nimpl A {\n    pub fn go(&self) {}\n}\n";
+        let syms = extract_symbols(text, "rs");
+        let (out, total) = render_symbols(&syms, 1, 200, &[]);
+        assert_eq!(total, 3);
+        assert!(out.contains("by kind: struct 1, impl 1, fn 1"));
+        assert!(out.contains("L1  struct A"));
+        assert!(out
+            .lines()
+            .any(|l| l.starts_with("  L3  ") && l.trim_end().ends_with(" go")));
     }
 
     #[test]
