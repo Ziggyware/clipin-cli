@@ -1,7 +1,6 @@
 //! clipin — Rust replica of clipin.ps1 (exact-behavior port + dual CF_HDROP / CF_UNICODETEXT)
 //! Build: cargo build --release
 
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -13,6 +12,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // ---------------------------------------------------------------------------
 // WIN32 STDIN PIPE DETECTION
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 mod stdin_pipe {
     use std::io::{self, Read};
     use std::ptr;
@@ -78,8 +78,35 @@ mod stdin_pipe {
 }
 
 // ---------------------------------------------------------------------------
+// NON-WINDOWS STDIN DETECTION — piped or redirected input is any stdin that is
+// not a terminal. Empty input counts as "no pipe" (like a Windows NUL device).
+// ---------------------------------------------------------------------------
+#[cfg(not(windows))]
+mod stdin_pipe {
+    use std::io::{self, IsTerminal, Read};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum StdinSource {
+        Interactive,
+        PipedText(String),
+    }
+
+    pub fn read_if_piped() -> StdinSource {
+        if io::stdin().is_terminal() {
+            return StdinSource::Interactive;
+        }
+        let mut buf = Vec::new();
+        match io::stdin().read_to_end(&mut buf) {
+            Ok(_) if !buf.is_empty() => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
+            _ => StdinSource::Interactive,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WIN32 MULTI-FORMAT CLIPBOARD ENGINE
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 mod clipboard {
     use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -361,6 +388,124 @@ mod clipboard {
 
 
 // ---------------------------------------------------------------------------
+// NON-WINDOWS CLIPBOARD — uses the system clipboard tools: pbcopy/pbpaste
+// (macOS), wl-copy/wl-paste (Wayland), xclip or xsel (X11). Explorer-style
+// file-drop (CF_HDROP) and raw images are Windows-only.
+// ---------------------------------------------------------------------------
+#[cfg(not(windows))]
+mod clipboard {
+    use std::io::{self, Write};
+    use std::process::{Command, Stdio};
+
+    struct Tool {
+        copy: &'static [&'static str],
+        paste: &'static [&'static str],
+    }
+
+    fn tools() -> Vec<Tool> {
+        if cfg!(target_os = "macos") {
+            return vec![Tool { copy: &["pbcopy"], paste: &["pbpaste"] }];
+        }
+        let mut v = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            v.push(Tool { copy: &["wl-copy"], paste: &["wl-paste", "--no-newline"] });
+        }
+        v.push(Tool {
+            copy: &["xclip", "-selection", "clipboard"],
+            paste: &["xclip", "-selection", "clipboard", "-o"],
+        });
+        v.push(Tool {
+            copy: &["xsel", "--clipboard", "--input"],
+            paste: &["xsel", "--clipboard", "--output"],
+        });
+        v
+    }
+
+    fn no_tool_error() -> String {
+        if cfg!(target_os = "macos") {
+            "pbcopy is not available".to_string()
+        } else {
+            "no clipboard tool found; install wl-clipboard (Wayland) or xclip/xsel (X11)".to_string()
+        }
+    }
+
+    /// Ok(true) = copied, Ok(false) = tool not installed, Err = tool failed.
+    fn copy_with(args: &[&str], text: &str) -> Result<bool, String> {
+        let mut child = match Command::new(args[0])
+            .args(&args[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {}", args[0], e)),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            // A tool may exit early; the exit status below reports that.
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let status = child.wait().map_err(|e| format!("{}: {}", args[0], e))?;
+        if status.success() {
+            Ok(true)
+        } else {
+            Err(format!("{} failed ({})", args[0], status))
+        }
+    }
+
+    pub fn set_text(text: &str) -> Result<(), String> {
+        let mut last_err = None;
+        for t in tools() {
+            match copy_with(t.copy, text) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(no_tool_error))
+    }
+
+    pub fn set_file_drop(_paths: &[String]) -> Result<(), String> {
+        Err("placing files on the clipboard is only supported on Windows; use -o=<file> to write the file list instead".into())
+    }
+
+    pub fn set_text_and_files(text: &str, paths: &[String]) -> Result<(), String> {
+        if !paths.is_empty() {
+            eprintln!("Warning: file-drop is Windows-only; copying text only.");
+        }
+        set_text(text)
+    }
+
+    fn paste_text() -> Option<String> {
+        for t in tools() {
+            if let Ok(out) = Command::new(t.paste[0])
+                .args(&t.paste[1..])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_text() -> Result<String, String> {
+        Ok(paste_text().unwrap_or_default())
+    }
+
+    pub fn get_snapshot() -> (String, Vec<String>) {
+        (paste_text().unwrap_or_default(), Vec::new())
+    }
+
+    pub fn clear() {
+        let _ = set_text("");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TEXT DECODING — clipboard text is CF_UNICODETEXT (UTF-16LE); decode the
 // source file from its real encoding instead of assuming UTF-8.
 // ---------------------------------------------------------------------------
@@ -461,9 +606,11 @@ mod textutil {
 // ONEDRIVE — Files On-Demand placeholders: hydrate before reading so a
 // cloud-only file does not fail, read as empty, or stall the bundle.
 // ---------------------------------------------------------------------------
+#[cfg_attr(not(windows), allow(dead_code))]
 mod onedrive {
     use std::fs;
     use std::io::Read as _;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt as _;
 
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
@@ -471,6 +618,12 @@ mod onedrive {
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+    #[cfg(not(windows))]
+    pub fn is_placeholder(_path: &str) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
     pub fn is_placeholder(path: &str) -> bool {
         match fs::metadata(path) {
             Ok(m) => {
@@ -541,7 +694,7 @@ mod onedrive {
         out.push_str(rest);
         if let Some(stripped) = out.strip_prefix('~') {
             if stripped.is_empty() || stripped.starts_with('\\') || stripped.starts_with('/') {
-                if let Ok(home) = std::env::var("USERPROFILE") {
+                if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
                     return format!("{}{}", home, stripped);
                 }
             }
@@ -1073,7 +1226,6 @@ mod pathutil {
 // token estimate/budget, symbol index, explicit omissions.
 // ---------------------------------------------------------------------------
 mod llmfmt {
-    use std::collections::HashSet;
 
     pub fn est_tokens(text: &str) -> usize {
         // Rough GPT-style estimate: ~4 chars/token, words as a floor.
@@ -1188,26 +1340,297 @@ mod llmfmt {
             || name.ends_with(".map")
     }
 
-    /// Cheap symbol index: declaration lines, capped.
-    pub fn symbols(text: &str, cap: usize) -> Vec<String> {
-        const KEYS: &[&str] = &[
-            "fn ", "pub fn ", "class ", "struct ", "enum ", "interface ",
-            "function ", "def ", "impl ", "trait ", "type ", "const fn ",
-            "public ", "private ", "protected ", "async fn ",
-        ];
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let t = line.trim_start();
-            if KEYS.iter().any(|k| t.starts_with(k)) {
-                let sig: String = t.chars().take(100).collect();
-                if seen.insert(sig.clone()) {
-                    out.push(sig);
-                    if out.len() >= cap { break; }
+    // -----------------------------------------------------------------------
+    // SYMBOL INDEX (used only by --symbols). Line-based and best-effort:
+    // covers Rust, Python, JS/TS, Go and struct/enum/class declarations.
+    // Nesting follows brace depth (indentation for Python).
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct Sym {
+        pub kind: &'static str,
+        pub name: String,
+        pub sig: String,
+        pub line: usize,
+        pub end: usize,
+        pub depth: usize,
+        pub doc: Option<String>,
+    }
+
+    const KEYWORDS: &[(&str, &str)] = &[
+        ("fn", "fn"),
+        ("def", "fn"),
+        ("func", "fn"),
+        ("function", "fn"),
+        ("struct", "struct"),
+        ("class", "class"),
+        ("enum", "enum"),
+        ("trait", "trait"),
+        ("interface", "interface"),
+        ("mod", "mod"),
+        ("type", "type"),
+        ("const", "const"),
+        ("static", "static"),
+        ("macro_rules!", "macro"),
+    ];
+
+    const MODIFIERS: &[&str] = &[
+        "pub", "pub(crate)", "pub(super)", "pub(self)", "export", "default",
+        "async", "unsafe", "extern", "private", "protected", "public",
+    ];
+
+    fn split_word(s: &str) -> (&str, &str) {
+        match s.find(char::is_whitespace) {
+            Some(i) => (&s[..i], s[i..].trim_start()),
+            None => (s, ""),
+        }
+    }
+
+    fn strip_modifiers(mut s: &str) -> &str {
+        loop {
+            let (word, rest) = split_word(s);
+            if !rest.is_empty() && MODIFIERS.iter().any(|m| *m == word) {
+                s = rest;
+            } else {
+                return s;
+            }
+        }
+    }
+
+    /// Returns (kind, name) when the trimmed line starts a declaration.
+    fn decl_kind_name(trimmed: &str) -> Option<(&'static str, String)> {
+        let first = trimmed.chars().next()?;
+        if matches!(first, '/' | '#' | '*' | '"' | '\'' | '@' | '}' | ')' | ']') {
+            return None;
+        }
+        let mut s = strip_modifiers(trimmed);
+        if s.starts_with("const fn ") {
+            s = &s["const ".len()..];
+        }
+        let (word, rest) = split_word(s);
+        let kind: &'static str = if word == "impl" || word.starts_with("impl<") {
+            "impl"
+        } else {
+            KEYWORDS.iter().find(|e| e.0 == word)?.1
+        };
+        let mut rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix("mut ") {
+            rest = r;
+        }
+        if rest.starts_with('(') {
+            // Go method receiver: func (r *T) Name(
+            rest = match rest.find(')') {
+                Some(i) => rest[i + 1..].trim_start(),
+                None => rest,
+            };
+        }
+        let name: String = if kind == "impl" {
+            rest.trim_end_matches('{').trim().to_string()
+        } else {
+            rest.chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect()
+        };
+        if name.is_empty() {
+            None
+        } else {
+            Some((kind, name))
+        }
+    }
+
+    /// Declaration text without the body opener or trailing punctuation.
+    fn signature(trimmed: &str) -> String {
+        let s = trimmed.trim_end();
+        let s = s.trim_end_matches('{').trim_end();
+        let s = s.trim_end_matches(';').trim_end();
+        let s = s.strip_suffix(':').unwrap_or(s); // Python "def f():"
+        const MAX: usize = 120;
+        if s.chars().count() > MAX {
+            let cut: String = s.chars().take(MAX - 3).collect();
+            format!("{}...", cut.trim_end())
+        } else {
+            s.to_string()
+        }
+    }
+
+    /// Net `{` and `}` counts on one line, ignoring strings, char literals
+    /// and `//` comments (best-effort).
+    fn brace_net(line: &str) -> (usize, usize) {
+        let b = line.as_bytes();
+        let (mut opens, mut closes) = (0usize, 0usize);
+        let mut in_str = false;
+        let mut i = 0usize;
+        while i < b.len() {
+            let c = b[i];
+            if in_str {
+                if c == b'\\' {
+                    i += 2;
+                    continue;
                 }
+                if c == b'"' {
+                    in_str = false;
+                }
+            } else if c == b'"' {
+                in_str = true;
+            } else if c == b'\'' {
+                if i + 2 < b.len() && b[i + 2] == b'\'' {
+                    i += 3;
+                    continue;
+                }
+                if i + 1 < b.len() && b[i + 1] == b'\\' {
+                    if let Some(off) = b[i + 2..].iter().position(|&x| x == b'\'') {
+                        i += 2 + off + 1;
+                        continue;
+                    }
+                }
+            } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                break;
+            } else if c == b'{' {
+                opens += 1;
+            } else if c == b'}' {
+                closes += 1;
+            }
+            i += 1;
+        }
+        (opens, closes)
+    }
+
+    /// Last line (1-based) of a brace-delimited declaration starting at `start`.
+    fn brace_end(lines: &[&str], start: usize) -> usize {
+        let mut bal: isize = 0;
+        let mut seen = false;
+        for (j, line) in lines.iter().enumerate().skip(start) {
+            let (o, c) = brace_net(line);
+            if o > 0 {
+                seen = true;
+            }
+            bal += o as isize - c as isize;
+            if seen && bal <= 0 {
+                return j + 1;
+            }
+            if !seen && line.trim_end().ends_with(';') {
+                return j + 1;
+            }
+        }
+        start + 1
+    }
+
+    /// Last line (1-based) of an indentation-delimited (Python) declaration.
+    fn python_end(lines: &[&str], start: usize, indent: usize) -> usize {
+        let mut last = start + 1;
+        for (j, line) in lines.iter().enumerate().skip(start + 1) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let ind = line.len() - line.trim_start().len();
+            if ind <= indent {
+                break;
+            }
+            last = j + 1;
+        }
+        last
+    }
+
+    /// Nearest `///` or `//!` doc summary above a declaration.
+    fn doc_above(lines: &[&str], i: usize) -> Option<String> {
+        let mut found: Option<String> = None;
+        let mut j = i;
+        while j > 0 {
+            j -= 1;
+            let t = lines[j].trim();
+            if t.starts_with("#[") {
+                continue;
+            }
+            match t.strip_prefix("///").or_else(|| t.strip_prefix("//!")) {
+                Some(body) => {
+                    let body = body.trim();
+                    if !body.is_empty() {
+                        found = Some(body.to_string());
+                    }
+                }
+                None => break,
+            }
+        }
+        found
+    }
+
+    pub fn extract_symbols(text: &str, ext: &str) -> Vec<Sym> {
+        let lines: Vec<&str> = text.lines().collect();
+        let python = ext.eq_ignore_ascii_case("py");
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        for (i, raw) in lines.iter().enumerate() {
+            let trimmed = raw.trim_start();
+            let indent = raw.len() - trimmed.len();
+            let cur_depth = if python { indent / 4 } else { depth };
+            if let Some((kind, name)) = decl_kind_name(trimmed) {
+                let end = if python {
+                    python_end(&lines, i, indent)
+                } else {
+                    brace_end(&lines, i)
+                };
+                out.push(Sym {
+                    kind,
+                    name,
+                    sig: signature(trimmed),
+                    line: i + 1,
+                    end,
+                    depth: cur_depth.min(8),
+                    doc: doc_above(&lines, i),
+                });
+            }
+            if !python {
+                let (o, c) = brace_net(raw);
+                depth = (depth + o).saturating_sub(c);
             }
         }
         out
+    }
+
+    /// Render symbols at a detail level: 1 = names, 2 = signatures, 3 = full
+    /// (adds doc summary and line span). Returns (text, matching count).
+    pub fn render_symbols(syms: &[Sym], level: u8, max: usize, kinds: &[String]) -> (String, usize) {
+        let picked: Vec<&Sym> = syms
+            .iter()
+            .filter(|s| kinds.is_empty() || kinds.iter().any(|k| k.eq_ignore_ascii_case(s.kind)))
+            .collect();
+        let total = picked.len();
+        let shown: &[&Sym] = &picked[..total.min(max)];
+        if shown.is_empty() {
+            return ("  (no symbols found)\n".to_string(), 0);
+        }
+        let lw = shown.iter().map(|s| s.line.to_string().len()).max().unwrap_or(1);
+        let kw = shown.iter().map(|s| s.kind.len()).max().unwrap_or(2);
+        let mut out = String::new();
+        for s in shown {
+            let ind = "  ".repeat(s.depth);
+            let ln = format!("L{:>w$}", s.line, w = lw);
+            if level <= 1 {
+                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.name, kw = kw));
+            } else {
+                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.sig, kw = kw));
+                if level >= 3 {
+                    if let Some(d) = &s.doc {
+                        out.push_str(&format!("        doc: {}\n", d));
+                    }
+                    let n = s.end - s.line + 1;
+                    out.push_str(&format!(
+                        "        lines {}-{} ({} line{})\n",
+                        s.line,
+                        s.end,
+                        n,
+                        if n == 1 { "" } else { "s" }
+                    ));
+                }
+            }
+        }
+        if total > shown.len() {
+            out.push_str(&format!(
+                "  ... {} more (raise with --symbol-max=<n>)\n",
+                total - shown.len()
+            ));
+        }
+        (out, total)
     }
 
     pub fn with_line_numbers(text: &str) -> String {
@@ -1254,6 +1677,13 @@ mod bundle {
         Ok(crate::textutil::decode_bytes(&bytes))
     }
 
+    #[derive(Clone)]
+    pub struct SymbolOpts {
+        pub level: u8,
+        pub max: usize,
+        pub kinds: Vec<String>,
+    }
+
     pub struct BundleOpts {
         pub line_numbers: bool,
         pub manifest: bool,
@@ -1262,7 +1692,7 @@ mod bundle {
         pub include_generated: bool,
         pub exclude_generated: bool,
         pub dedupe: bool,
-        pub symbols: bool,
+        pub symbols: Option<SymbolOpts>,
         pub skip_binary: bool,
         pub normalize_eol: bool,
         pub full_paths: bool,
@@ -1355,6 +1785,10 @@ mod bundle {
                     omitted.push(format!("{} (binary, skipped via --skip-binary)", name));
                     continue;
                 }
+                if opts.symbols.is_some() {
+                    omitted.push(format!("{} (binary, no symbols)", name));
+                    continue;
+                }
                 if let Err(e) = crate::onedrive::hydrate(f) {
                     crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
                     continue;
@@ -1420,13 +1854,19 @@ mod bundle {
                         ));
                         out.push_str(&name);
                         out.push('\n');
-                        if opts.symbols {
-                            let syms = crate::llmfmt::symbols(&content, 30);
-                            if !syms.is_empty() {
-                                out.push_str("symbols: ");
-                                out.push_str(&syms.join(" | "));
-                                out.push('\n');
-                            }
+                        if let Some(sym) = &opts.symbols {
+                            // Symbols mode: declarations only, file body is never emitted.
+                            let found = crate::llmfmt::extract_symbols(&content, ext);
+                            let (body, total) =
+                                crate::llmfmt::render_symbols(&found, sym.level, sym.max, &sym.kinds);
+                            let detail = match sym.level {
+                                1 => "names",
+                                3 => "full",
+                                _ => "sigs",
+                            };
+                            out.push_str(&format!("  {} symbol(s), detail: {}\n", total, detail));
+                            out.push_str(&body);
+                            continue;
                         }
                         if is_default_fence {
                             for _ in 0..fence_len {
@@ -1550,7 +1990,11 @@ struct Cfg {
     max_size: Option<u64>,
     skip_binary: bool,
     no_dedupe: bool,
-    no_symbols: bool,
+    symbols: bool,
+    symbol_level: u8,
+    symbol_max: usize,
+    symbol_kinds: Vec<String>,
+    symbol_opts_given: bool,
     full_paths: bool,
     normalize_eol: bool,
     sort_by: Option<String>,
@@ -1593,6 +2037,7 @@ fn parse_size(s: &str) -> Option<u64> {
     Some(n.saturating_mul(mult))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -1611,6 +2056,8 @@ fn format_bytes(n: u64) -> String {
 fn parse() -> Cfg {
     let mut c = Cfg {
         as_llm: true, // Default mode is LLM now
+        symbol_level: 2,
+        symbol_max: 200,
         fence: "`".repeat(3),
         ..Default::default()
     };
@@ -1686,8 +2133,8 @@ fn parse() -> Cfg {
             "--skip-binary" => c.skip_binary = true,
             "--no-dedupe" => c.no_dedupe = true,
             "--dedupe" => c.no_dedupe = false,
-            "--no-symbols" => c.no_symbols = true,
-            "--symbols" => c.no_symbols = false,
+            "--symbols" => c.symbols = true,
+            "--no-symbols" => c.symbols = false,
             "--full-paths" | "--absolute" => c.full_paths = true,
             "--relative" => c.full_paths = false,
             "--normalize" | "--normalize-eol" => c.normalize_eol = true,
@@ -1790,6 +2237,39 @@ fn parse() -> Cfg {
             s if s.starts_with("--sort:") => {
                 c.sort_by = Some(s[7..].to_ascii_lowercase());
             }
+            s if kv(s, "--symbols").is_some() => {
+                c.symbols = true;
+                let v = kv(s, "--symbols").unwrap_or("");
+                match parse_detail(v) {
+                    Some(l) => c.symbol_level = l,
+                    None => eprintln!("Warning: unknown symbol detail '{}' (use names, sigs or full)", v),
+                }
+            }
+            s if kv(s, "--symbol-detail").is_some() => {
+                c.symbol_opts_given = true;
+                let v = kv(s, "--symbol-detail").unwrap_or("");
+                match parse_detail(v) {
+                    Some(l) => c.symbol_level = l,
+                    None => eprintln!("Warning: unknown symbol detail '{}' (use names, sigs or full)", v),
+                }
+            }
+            s if kv(s, "--symbol-max").is_some() => {
+                c.symbol_opts_given = true;
+                let v = kv(s, "--symbol-max").unwrap_or("");
+                match v.parse::<usize>() {
+                    Ok(n) if n > 0 => c.symbol_max = n,
+                    _ => eprintln!("Warning: --symbol-max needs a positive number (got '{}')", v),
+                }
+            }
+            s if kv(s, "--symbol-kinds").is_some() => {
+                c.symbol_opts_given = true;
+                c.symbol_kinds = kv(s, "--symbol-kinds")
+                    .unwrap_or("")
+                    .split(',')
+                    .map(|k| normalize_kind(k.trim()))
+                    .filter(|k| !k.is_empty())
+                    .collect();
+            }
             s if s.starts_with("--") => {
                 eprintln!("Warning: unknown flag '{}' (ignored)", s);
             }
@@ -1797,6 +2277,30 @@ fn parse() -> Cfg {
         }
     }
     c
+}
+
+/// `key=value` or `key:value` flag form; returns the value part.
+fn kv<'a>(s: &'a str, key: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(key)?;
+    rest.strip_prefix('=').or_else(|| rest.strip_prefix(':'))
+}
+
+fn parse_detail(v: &str) -> Option<u8> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "names" | "name" | "1" => Some(1),
+        "sigs" | "sig" | "signatures" | "2" => Some(2),
+        "full" | "3" => Some(3),
+        _ => None,
+    }
+}
+
+fn normalize_kind(k: &str) -> String {
+    let k = k.to_ascii_lowercase();
+    if matches!(k.as_str(), "def" | "func" | "function") {
+        "fn".to_string()
+    } else {
+        k
+    }
 }
 
 pub fn tr(on: bool, tag: &str, msg: &str) {
@@ -1882,7 +2386,14 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
     --no-dedupe           Include identical files instead of deduping them
-    --no-symbols          Omit the per-file symbol index
+    SYMBOLS (declarations only; file contents are not included)
+    --symbols             Symbol index per file (detail: sigs)
+    --symbols=<level>     Detail level: names | sigs | full (or 1 | 2 | 3)
+    --symbol-detail=<l>   Same as --symbols=<level>
+    --symbol-max=<n>      Max symbols shown per file (default 200)
+    --symbol-kinds=<k,..> Only these kinds: fn, struct, enum, trait, impl, mod,
+                          type, const, static, class, interface, macro
+    --no-symbols          Do not output symbols (default)
     --full-paths --absolute  Use absolute paths in bundle headers
     --normalize --normalize-eol  Convert CRLF to LF in bundled text
 
@@ -1954,7 +2465,8 @@ fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool)
     let mut want = expected_files.to_vec();
     got.sort();
     want.sort();
-    let files_ok = got == want;
+    // File-drop is Windows-only; elsewhere only the text can be verified.
+    let files_ok = !cfg!(windows) || got == want;
     if text_ok && files_ok {
         status(quiet, "Verified: clipboard matches.");
     } else {
@@ -1985,6 +2497,9 @@ pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
 
 fn main() {
     let mut cfg = parse();
+    if cfg.symbol_opts_given && !cfg.symbols {
+        eprintln!("Warning: --symbol-* options have no effect without --symbols.");
+    }
 
     if cfg.version {
         println!("clipin {}", VERSION);
@@ -2318,7 +2833,15 @@ fn main() {
                 include_generated: cfg.include_lockfiles,
                 exclude_generated: cfg.exclude_lockfiles,
                 dedupe: !cfg.no_dedupe,
-                symbols: !cfg.no_symbols,
+                symbols: if cfg.symbols {
+                    Some(bundle::SymbolOpts {
+                        level: cfg.symbol_level,
+                        max: cfg.symbol_max,
+                        kinds: cfg.symbol_kinds.clone(),
+                    })
+                } else {
+                    None
+                },
                 skip_binary: cfg.skip_binary,
                 normalize_eol: cfg.normalize_eol,
                 full_paths: cfg.full_paths,
@@ -2556,6 +3079,10 @@ fn main() {
     if cfg.verify {
         eprintln!("Warning: --verify is not supported for raw images; skipping verification.");
     }
+    if !cfg!(windows) {
+        eprintln!("Error: raw-image clipboard is only supported on Windows; use --b64 or --data for text output.");
+        process::exit(1);
+    }
     let ps = format!(
         "Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \
          $b=[System.Drawing.Image]::FromFile('{}'); \
@@ -2576,7 +3103,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::llmfmt::{est_tokens, is_generated, is_lockfile, scrub_secrets, symbols, with_line_numbers};
+    use super::llmfmt::{est_tokens, extract_symbols, is_generated, is_lockfile, scrub_secrets, with_line_numbers};
     use super::textutil::{decode_bytes, is_binary_file};
     use super::{format_bytes, parse_size};
 
@@ -2662,11 +3189,23 @@ mod tests {
     }
 
     #[test]
-    fn symbols_and_line_numbers() {
-        let text = "fn main() {}\nstruct Foo;\nlet x = 1;\n";
-        let syms = symbols(text, 30);
-        assert!(syms.iter().any(|s| s.contains("fn main")));
-        assert!(syms.iter().any(|s| s.contains("struct Foo")));
+    fn symbols_extract_kind_name_and_nesting() {
+        let text = "pub fn main() {\n    fn inner() {}\n}\nstruct Foo;\n";
+        let syms = extract_symbols(text, "rs");
+        assert_eq!(syms.len(), 3);
+        assert_eq!(syms[0].kind, "fn");
+        assert_eq!(syms[0].name, "main");
+        assert_eq!(syms[0].line, 1);
+        assert_eq!(syms[0].end, 3);
+        assert_eq!(syms[1].name, "inner");
+        assert_eq!(syms[1].depth, 1);
+        assert_eq!(syms[2].kind, "struct");
+        assert_eq!(syms[2].name, "Foo");
+        assert_eq!(syms[2].end, 4);
+    }
+
+    #[test]
+    fn line_numbers_are_prefixed() {
         let numbered = with_line_numbers("a\nb");
         assert!(numbered.contains("1 | a"));
         assert!(numbered.contains("2 | b"));

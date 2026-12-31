@@ -1,6 +1,6 @@
 # clipin
 
-A fast, single-binary clipboard-input utility for Windows — copy files onto the clipboard as LLM-ready fenced bundles, plain text, Base64, HTML data URIs, raw images, or Explorer file-drops.
+A fast, single-binary clipboard-input utility for Windows, macOS, and Linux — copy files onto the clipboard as LLM-ready fenced bundles, plain text, Base64, HTML data URIs, raw images, or Explorer file-drops.
 
 Rust port of the original `clipin.ps1` PowerShell utility, trading ~300–500 ms interpreter startup for a native executable that starts in single-digit milliseconds. The CLI surface and clipboard formats heavily mirror the PowerShell original, optimized for developer workflows.
 
@@ -16,7 +16,7 @@ The PowerShell version paid a fixed interpreter tax on every invocation and requ
 
 ### Build from source
 
-Requires the Rust toolchain ([rustup.rs](https://rustup.rs/)) with the MSVC target (the default on Windows).
+Requires the Rust toolchain ([rustup.rs](https://rustup.rs/)). On Windows, use the MSVC target (the default). On macOS and Linux, `cargo build --release` works as-is.
 
 ```powershell
 git clone [https://github.com/ziggyware/clipin-cli.git](https://github.com/ziggyware/clipin-cli.git)
@@ -85,7 +85,10 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `--sort=name\|size\|mtime` | | Order files (default: name) |
 | `--reverse` | | Reverse file order |
 | `--no-dedupe` | | Keep identical files instead of listing them as duplicates |
-| `--no-symbols` | | Omit the per-file symbol index |
+| `--symbols` | | Output only each file's declarations (detail `sigs`), with no file contents |
+| `--symbols=<level>` / `--symbol-detail=<level>` | | Detail: `names` (name and line), `sigs` (signature and line, default), `full` (adds doc summary and line span) |
+| `--symbol-max=<n>` | | Max symbols per file (default 200) |
+| `--symbol-kinds=<k,...>` | | Only these kinds, e.g. `fn,struct`; `def` and `func` count as `fn` |
 | `--full-paths` | `--absolute` | Use absolute paths in bundle headers |
 | `--normalize` | `--normalize-eol` | Convert CRLF to LF inside bundled text |
 
@@ -117,6 +120,7 @@ clipin Cargo.lock              # Lockfile copied even if .gitignore lists it
 clipin . -r --dry-run          # Preview a recursive bundle without touching the clipboard
 clipin . -r -o=bundle.md       # Write the bundle to a file
 clipin src -r --max-bytes=512K --sort=size  # Cap the bundle size, smallest files first
+clipin src -r --symbols=full -o=symbols.md  # Declarations only, with doc lines and spans
 ```
 
 ### Piped input
@@ -148,12 +152,18 @@ Get-Content changelog.txt | clipin --append
 - **Dry runs and previews.** `--dry-run` reports the file list, byte size, estimated tokens and omissions, then shows the start of the bundle. Nothing is written to the clipboard, and the existing clipboard contents are left alone.
 - **Friendlier empty results.** When nothing matches, clipin explains the likely cause (extension filter, `.gitignore`, lockfile collapsing, size limits).
 - **Unknown flags** produce a warning instead of being silently ignored.
-- **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256), each text file carries a capped symbol index, identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
+- **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256),  identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
 - **OneDrive.** Files On-Demand placeholders (cloud-only files) are hydrated/downloaded before reading, `%OneDrive%`-style variables and `~` in paths are expanded, and a download failure names OneDrive instead of failing silently.
 
 ## Compatibility
 
-Windows only. Clipboard access is implemented directly against the Win32 API (`OpenClipboard`, `SetClipboardData` with `CF_UNICODETEXT` / `CF_HDROP`), so there is no cross-platform build. The raw-image path shells out to PowerShell's `System.Windows.Forms.Clipboard` for device-independent-bitmap synthesis.
+Builds and runs on Windows, macOS, and Linux.
+
+- **Windows:** full feature set. Clipboard access uses the Win32 API (`CF_UNICODETEXT` / `CF_HDROP`), so file-drops, file bundles, and raw images all work. Raw images shell out to PowerShell's `System.Windows.Forms.Clipboard`.
+- **macOS:** text clipboard only, via `pbcopy` / `pbpaste`.
+- **Linux:** text clipboard only, via `wl-copy` / `wl-paste` (Wayland) or `xclip` / `xsel` (X11). Install one of them.
+
+On macOS and Linux, file-drops and raw images are not available. Use `-o=<file>` to write a bundle or file list to disk, or `--b64` / `--data` for text output.
 
 ## License
 
