@@ -1262,7 +1262,7 @@ mod bundle {
         pub include_generated: bool,
         pub exclude_generated: bool,
         pub dedupe: bool,
-        pub symbols: bool,
+        pub symbols_only: bool,
         pub skip_binary: bool,
         pub normalize_eol: bool,
         pub full_paths: bool,
@@ -1355,6 +1355,10 @@ mod bundle {
                     omitted.push(format!("{} (binary, skipped via --skip-binary)", name));
                     continue;
                 }
+                if opts.symbols_only {
+                    omitted.push(format!("{} (binary, no symbols)", name));
+                    continue;
+                }
                 if let Err(e) = crate::onedrive::hydrate(f) {
                     crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
                     continue;
@@ -1420,13 +1424,18 @@ mod bundle {
                         ));
                         out.push_str(&name);
                         out.push('\n');
-                        if opts.symbols {
-                            let syms = crate::llmfmt::symbols(&content, 30);
-                            if !syms.is_empty() {
-                                out.push_str("symbols: ");
-                                out.push_str(&syms.join(" | "));
-                                out.push('\n');
+                        if opts.symbols_only {
+                            // Symbols mode: declarations only, file body is never emitted.
+                            let syms = crate::llmfmt::symbols(&content, 200);
+                            if syms.is_empty() {
+                                out.push_str("(no symbols found)\n");
+                            } else {
+                                for sym in &syms {
+                                    out.push_str(sym.trim_end_matches([' ', '{']));
+                                    out.push('\n');
+                                }
                             }
+                            continue;
                         }
                         if is_default_fence {
                             for _ in 0..fence_len {
@@ -1550,7 +1559,7 @@ struct Cfg {
     max_size: Option<u64>,
     skip_binary: bool,
     no_dedupe: bool,
-    no_symbols: bool,
+    symbols: bool,
     full_paths: bool,
     normalize_eol: bool,
     sort_by: Option<String>,
@@ -1686,8 +1695,8 @@ fn parse() -> Cfg {
             "--skip-binary" => c.skip_binary = true,
             "--no-dedupe" => c.no_dedupe = true,
             "--dedupe" => c.no_dedupe = false,
-            "--no-symbols" => c.no_symbols = true,
-            "--symbols" => c.no_symbols = false,
+            "--symbols" => c.symbols = true,
+            "--no-symbols" => c.symbols = false,
             "--full-paths" | "--absolute" => c.full_paths = true,
             "--relative" => c.full_paths = false,
             "--normalize" | "--normalize-eol" => c.normalize_eol = true,
@@ -1882,7 +1891,7 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
     --no-dedupe           Include identical files instead of deduping them
-    --no-symbols          Omit the per-file symbol index
+    --symbols             Output ONLY the symbol index per file (no file contents)
     --full-paths --absolute  Use absolute paths in bundle headers
     --normalize --normalize-eol  Convert CRLF to LF in bundled text
 
@@ -2318,7 +2327,7 @@ fn main() {
                 include_generated: cfg.include_lockfiles,
                 exclude_generated: cfg.exclude_lockfiles,
                 dedupe: !cfg.no_dedupe,
-                symbols: !cfg.no_symbols,
+                symbols_only: cfg.symbols,
                 skip_binary: cfg.skip_binary,
                 normalize_eol: cfg.normalize_eol,
                 full_paths: cfg.full_paths,

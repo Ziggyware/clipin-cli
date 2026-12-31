@@ -85,7 +85,7 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `--sort=name\|size\|mtime` | | Order files (default: name) |
 | `--reverse` | | Reverse file order |
 | `--no-dedupe` | | Keep identical files instead of listing them as duplicates |
-| `--no-symbols` | | Omit the per-file symbol index |
+| `--symbols` | | Output only each file's symbol index (declarations), with no file contents |
 | `--full-paths` | `--absolute` | Use absolute paths in bundle headers |
 | `--normalize` | `--normalize-eol` | Convert CRLF to LF inside bundled text |
 
@@ -148,7 +148,7 @@ Get-Content changelog.txt | clipin --append
 - **Dry runs and previews.** `--dry-run` reports the file list, byte size, estimated tokens and omissions, then shows the start of the bundle. Nothing is written to the clipboard, and the existing clipboard contents are left alone.
 - **Friendlier empty results.** When nothing matches, clipin explains the likely cause (extension filter, `.gitignore`, lockfile collapsing, size limits).
 - **Unknown flags** produce a warning instead of being silently ignored.
-- **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256), each text file carries a capped symbol index, identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
+- **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256),  identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
 - **OneDrive.** Files On-Demand placeholders (cloud-only files) are hydrated/downloaded before reading, `%OneDrive%`-style variables and `~` in paths are expanded, and a download failure names OneDrive instead of failing silently.
 
 ## Compatibility
