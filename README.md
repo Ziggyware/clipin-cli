@@ -135,7 +135,6 @@ Get-Content changelog.txt | clipin --append
 ## Behavior notes
 
 - **Names.** Files inside the current folder are named relative to it. Files outside it are named relative to the folder you pointed at, so `clipin ..\proj\* -r` gives `src/main.rs`, not `main.rs`.
-
 - **Extension Filtering.** The `-e=` flag supports comma-separated lists and automatically strips leading dots (e.g., `-e=.rs,toml` and `-e=rs,toml` are identical). It applies to both literal files and recursive directory walks.
 - **Multi-file auto-promotion.** If you opt *out* of LLM mode (e.g., using `--raw`) but pass multiple file paths without `--append`, `clipin` will automatically promote the operation to an Explorer file-drop to prevent data loss or mangling.
 - **Append semantics.** `--append` *prepends* existing clipboard content ahead of the new payload — deliberately preserving the original PowerShell script's ordering logic.
