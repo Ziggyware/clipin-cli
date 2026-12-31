@@ -166,6 +166,16 @@ Builds and runs on Windows, macOS, and Linux.
 
 On macOS and Linux, file-drops and raw images are not available. Use `-o=<file>` to write a bundle or file list to disk, or `--b64` / `--data` for text output.
 
+## Tests
+
+```bash
+cargo test                 # unit tests (src/main.rs) and end-to-end tests (tests/cli.rs)
+cargo test --test cli      # only the end-to-end tests
+cargo test names_          # any test whose name contains "names_"
+```
+
+The end-to-end tests run the built `clipin` binary against temporary folders and write to files or stdout (`-o=`, `--print`, `--dry-run`), so they never touch the real clipboard. They cover bundles, dedupe, lockfiles, gitignore, symbols (detail levels, filters, cfg tags), piped input, and file naming.
+
 ## License
 
 MIT
