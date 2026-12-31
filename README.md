@@ -61,6 +61,33 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `-e=..`| `--ext=..` | Filter by multiple extensions (comma-separated, e.g., `-e=rs,toml`) |
 | `--fence:<chars>` | | Fence marker sequence (default: three backticks) |
 | `--fmt:<ext>` | | Image format hint (`png` \| `jpg` \| `bmp` \| `gif` \| `tif`) |
+| `--print` | `--stdout` | Print the bundle to stdout instead of the clipboard |
+| `-o=<file>` | `--output=<file>` | Write the bundle to a file instead of the clipboard |
+| `--dry-run` | `--list` / `--preview` | Show what would be copied (files, size, tokens, omissions) without touching the clipboard |
+| `--count` / `--size` | | Print only the resolved file count, or total bytes |
+| `--verbose` | `-v` | Per-file included/omitted detail |
+| `--quiet` | `-q` | Suppress status messages (errors still print) |
+| `--verify` | | Read the clipboard back after writing and confirm it matches |
+| `--info` | | Show current clipboard contents summary and exit |
+| `--clear` | | Empty the clipboard and exit |
+| `--version` | `-V` | Print the version and exit |
+| `--no-hdrop` | `--text-only` | Write text only; skip the Explorer file-drop (`CF_HDROP`) |
+| `--include-lockfiles` | `--include-generated`, `--force` | Include lockfiles and generated files discovered by recursion |
+| `--exclude-lockfiles` | `--exclude-generated` | Drop lockfiles and generated files even when named explicitly |
+| `--exclude=<glob>` | | Exclude a path or glob (repeatable; same as `!<glob>`) |
+| `--no-gitignore` | | Include files that `.gitignore` would skip |
+| `--no-hidden` | | Skip dotfiles and dot-directories (below the search root) |
+| `--max-depth=<n>` | | Limit recursion depth |
+| `--max-files=<n>` | | Copy at most `n` files |
+| `--max-bytes=<size>` | | Stop adding files once the bundle reaches `<size>` (`512K`, `2M`, …) |
+| `--min-size=<size>` / `--max-size=<size>` | | Filter files by size |
+| `--skip-binary` | | Omit binary files from the bundle instead of Base64-encoding them |
+| `--sort=name\|size\|mtime` | | Order files (default: name) |
+| `--reverse` | | Reverse file order |
+| `--no-dedupe` | | Keep identical files instead of listing them as duplicates |
+| `--no-symbols` | | Omit the per-file symbol index |
+| `--full-paths` | `--absolute` | Use absolute paths in bundle headers |
+| `--normalize` | `--normalize-eol` | Convert CRLF to LF inside bundled text |
 
 ### Modes
 
@@ -86,6 +113,10 @@ clipin a.txt b.txt --names     # Copy only "a.txt\nb.txt" to the clipboard
 clipin logo.png --b64          # Image as a Base64 string
 clipin logo.png --data         # Image as an HTML data URI
 clipin diagram.png             # Raw image onto the clipboard
+clipin Cargo.lock              # Lockfile copied even if .gitignore lists it
+clipin . -r --dry-run          # Preview a recursive bundle without touching the clipboard
+clipin . -r -o=bundle.md       # Write the bundle to a file
+clipin src -r --max-bytes=512K --sort=size  # Cap the bundle size, smallest files first
 ```
 
 ### Piped input
@@ -104,6 +135,19 @@ Get-Content changelog.txt | clipin --append
 - **Append semantics.** `--append` *prepends* existing clipboard content ahead of the new payload — deliberately preserving the original PowerShell script's ordering logic.
 - **Encoding.** Text is decoded from its real encoding (BOM-aware UTF-8/UTF-16/UTF-32, strict UTF-8, then Windows-1252) and stored on the clipboard as `CF_UNICODETEXT` (UTF-16LE). Piped stdin is decoded the same way.
 - **PDF / binary.** PDFs and other binary files are never decoded as text: in the LLM bundle and `--raw` they are embedded as Base64 (plus the `CF_HDROP` file-drop), `--b64`/`--data` work on them (`application/pdf`), and with no encoding flag they copy as a file-drop.
+- **Lockfiles and generated files.** `Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `go.sum`, `uv.lock`, minified JS/CSS and source maps are collapsed in multi-file bundles, but a file you name explicitly is always included, even if `.gitignore` lists it:
+
+  ```powershell
+  clipin Cargo.lock                 # copied
+  clipin Cargo.toml Cargo.lock      # both copied
+  clipin . -r                       # Cargo.lock listed under "omitted"
+  clipin . -r --include-lockfiles   # Cargo.lock included
+  ```
+
+  When lockfiles are collapsed, clipin prints a note pointing to `--include-lockfiles`.
+- **Dry runs and previews.** `--dry-run` reports the file list, byte size, estimated tokens and omissions, then shows the start of the bundle. Nothing is written to the clipboard, and the existing clipboard contents are left alone.
+- **Friendlier empty results.** When nothing matches, clipin explains the likely cause (extension filter, `.gitignore`, lockfile collapsing, size limits).
+- **Unknown flags** produce a warning instead of being silently ignored.
 - **LLM bundle format.** Bundles start with a manifest (files included/omitted, bytes, estimated tokens, per-file language/lines/bytes/token estimate/sha256), each text file carries a capped symbol index, identical files are deduped, lockfiles/minified/generated files collapse into the omitted list, common secret shapes are redacted, and every omission is listed with its reason in a footer. Flags: `--lines` (line numbers), `--max-tokens=<n>` (token budget), `--no-manifest`, `--no-redact`.
 - **OneDrive.** Files On-Demand placeholders (cloud-only files) are hydrated/downloaded before reading, `%OneDrive%`-style variables and `~` in paths are expanded, and a download failure names OneDrive instead of failing silently.
 

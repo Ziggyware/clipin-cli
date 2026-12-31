@@ -1,11 +1,14 @@
 //! clipin — Rust replica of clipin.ps1 (exact-behavior port + dual CF_HDROP / CF_UNICODETEXT)
 //! Build: cargo build --release
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // ---------------------------------------------------------------------------
 // WIN32 STDIN PIPE DETECTION
@@ -621,7 +624,7 @@ mod imgutil {
 mod pathutil {
     use glob::glob;
     use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -712,13 +715,94 @@ mod pathutil {
         }
     }
 
+    /// Options controlling path expansion. All default to the historical
+    /// behaviour (respect .gitignore, include hidden files, unlimited
+    /// depth, no size limits) so existing invocations are unchanged.
+    pub struct ExpandOpts {
+        pub recursive: bool,
+        pub exts: Vec<String>,
+        pub no_gitignore: bool,
+        pub no_hidden: bool,
+        pub max_depth: Option<usize>,
+        pub exclude_patterns: Vec<String>,
+        pub min_size: Option<u64>,
+        pub max_size: Option<u64>,
+        pub include_lockfiles: bool,
+    }
+
+    impl Default for ExpandOpts {
+        fn default() -> Self {
+            Self {
+                recursive: false,
+                exts: Vec::new(),
+                no_gitignore: false,
+                no_hidden: false,
+                max_depth: None,
+                exclude_patterns: Vec::new(),
+                min_size: None,
+                max_size: None,
+                include_lockfiles: false,
+            }
+        }
+    }
+
+    fn is_literal_pattern(pat: &str) -> bool {
+        !pat.contains('*') && !pat.contains('?')
+    }
+
+    /// True if any component *below* `root` starts with a dot. Only the
+    /// relative part is checked so a hidden parent directory of the
+    /// search root (e.g. `~/.config/proj`) does not hide everything.
+    fn is_hidden_path(root: &Path, p: &Path) -> bool {
+        let rel = p.strip_prefix(root).unwrap_or(p);
+        rel.components().any(|c| {
+            let s = c.as_os_str().to_string_lossy();
+            s.starts_with('.') && s != "." && s != ".."
+        })
+    }
+
+    fn depth_relative(root: &Path, p: &Path) -> usize {
+        if let Ok(rel) = p.strip_prefix(root) {
+            return rel.components().count();
+        }
+        // Fallback: count separators in the full path.
+        p.to_string_lossy().split(['/', '\\']).count()
+    }
+
+    fn matches_size(p: &Path, min: Option<u64>, max: Option<u64>) -> bool {
+        if min.is_none() && max.is_none() {
+            return true;
+        }
+        let len = match fs::metadata(p) {
+            Ok(m) => m.len(),
+            Err(_) => return true,
+        };
+        if let Some(lo) = min {
+            if len < lo {
+                return false;
+            }
+        }
+        if let Some(hi) = max {
+            if len > hi {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Resolve patterns to absolute file paths.
+    /// Returns `(files, explicit)` where `explicit` holds the canonical
+    /// absolute paths of files that were *explicitly* requested (literal
+    /// files or glob matches) as opposed to files merely discovered via a
+    /// directory walk. The bundle uses this to avoid collapsing
+    /// lockfiles/generated files that the user explicitly asked for.
     pub fn expand(
         patterns: &[String],
-        recursive: bool,
-        exts: &[String],
+        opts: &ExpandOpts,
         current_dir: &Path,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, HashSet<String>) {
         let mut out: Vec<String> = Vec::new();
+        let mut explicit: HashSet<String> = HashSet::new();
         let mut includes = Vec::new();
         let mut excludes_str = Vec::new();
         let mut excludes_glob = Vec::new();
@@ -734,24 +818,40 @@ mod pathutil {
                 excludes_str.push(norm);
             } else {
                 includes.push(p);
-                if !p.contains('*') && !p.contains('?') {
+                if is_literal_pattern(p) {
                     let norm = p.replace('\\', "/").trim_end_matches('/').to_string();
                     explicit_includes.push(norm);
                 }
             }
         }
+        // `--exclude=<pattern>` is an alias for `!<pattern>`.
+        for ex in &opts.exclude_patterns {
+            let norm = ex.replace('\\', "/");
+            if let Ok(pat) = glob::Pattern::new(&norm) {
+                excludes_glob.push(pat);
+            }
+            excludes_str.push(norm);
+        }
+
+        // Canonical (lowercased) absolute paths of literal includes, used
+        // for a robust .gitignore bypass that tolerates `./`, absolute vs
+        // relative spellings and Windows case differences.
+        let explicit_canonical: Vec<String> = explicit_includes
+            .iter()
+            .map(|e| abs(Path::new(e)).to_ascii_lowercase())
+            .collect();
 
         let cache = RefCell::new(GitignoreCache::new());
 
         let matches_ext = |p: &Path| -> bool {
-            if exts.is_empty() {
+            if opts.exts.is_empty() {
                 return true;
             }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
+            opts.exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
         };
 
-        let is_excluded = |p: &Path| -> bool {
+        let is_excluded = |p: &Path, is_explicit_match: bool| -> bool {
             let p_str = p.to_string_lossy().replace('\\', "/");
             let rel_p_str = if let Ok(rel) = p.strip_prefix(current_dir) {
                 rel.to_string_lossy().replace('\\', "/")
@@ -781,6 +881,10 @@ mod pathutil {
                 }
             }
 
+            if opts.no_gitignore {
+                return false;
+            }
+
             let mut ignored_by_gi = false;
             let mut ancestors = Vec::new();
             let mut curr = if p.is_dir() { Some(p) } else { p.parent() };
@@ -799,15 +903,45 @@ mod pathutil {
             }
 
             if ignored_by_gi {
-                for exp in &explicit_includes {
-                    if rel_p_str == *exp
-                        || (rel_p_str.starts_with(exp.as_str())
-                            && rel_p_str.as_bytes().get(exp.len()) == Some(&b'/'))
-                        || p_str == *exp
-                    {
-                        ignored_by_gi = false;
-                        break;
+                // Files matched via an explicit file/glob pattern bypass
+                // .gitignore (e.g. `clipin Cargo.lock` always works even
+                // when Cargo.lock is gitignored).
+                if is_explicit_match {
+                    ignored_by_gi = false;
+                }
+                // Files under an explicitly listed directory also bypass.
+                if ignored_by_gi {
+                    let canon = abs(p).to_ascii_lowercase();
+                    for exp in &explicit_canonical {
+                        if canon == *exp
+                            || canon.starts_with(&format!("{}/", exp))
+                            || canon.starts_with(&format!("{}\\", exp))
+                        {
+                            ignored_by_gi = false;
+                            break;
+                        }
                     }
+                }
+                // Fallback string check for non-canonicalizable paths.
+                if ignored_by_gi {
+                    for exp in &explicit_includes {
+                        if rel_p_str == *exp
+                            || (rel_p_str.starts_with(exp.as_str())
+                                && rel_p_str.as_bytes().get(exp.len()) == Some(&b'/'))
+                            || p_str == *exp
+                        {
+                            ignored_by_gi = false;
+                            break;
+                        }
+                    }
+                }
+                // `--include-lockfiles` also bypasses .gitignore for
+                // lockfiles/generated files discovered via recursion.
+                if ignored_by_gi
+                    && opts.include_lockfiles
+                    && crate::llmfmt::is_generated(&p_str)
+                {
+                    ignored_by_gi = false;
                 }
             }
 
@@ -816,24 +950,40 @@ mod pathutil {
 
         for pat in includes {
             let p = Path::new(pat);
+            let literal = is_literal_pattern(pat);
             if p.is_dir() {
-                let g = if recursive {
+                let g = if opts.recursive {
                     format!("{}/**/*", pat)
                 } else {
                     format!("{}/*", pat)
                 };
                 if let Ok(it) = glob(&g) {
                     for e in it.flatten() {
-                        if !is_excluded(&e) && e.is_file() && matches_ext(&e) {
-                            out.push(abs(&e));
+                        if is_excluded(&e, false) {
+                            continue;
                         }
+                        if !e.is_file() || !matches_ext(&e) {
+                            continue;
+                        }
+                        if opts.no_hidden && is_hidden_path(p, &e) {
+                            continue;
+                        }
+                        if !matches_size(&e, opts.min_size, opts.max_size) {
+                            continue;
+                        }
+                        if let Some(max_d) = opts.max_depth {
+                            if depth_relative(p, &e) > max_d {
+                                continue;
+                            }
+                        }
+                        out.push(abs(&e));
                     }
                 }
                 continue;
             }
 
             let mut search_patterns = vec![pat.clone()];
-            if recursive && (pat.contains('*') || pat.contains('?')) {
+            if opts.recursive && !literal {
                 search_patterns.push(format!("**/{}", pat));
             }
 
@@ -844,32 +994,70 @@ mod pathutil {
                     Err(_) => continue,
                 };
                 for e in it.flatten() {
-                    if is_excluded(&e) {
+                    if is_excluded(&e, true) {
                         continue;
                     }
                     if e.is_dir() {
-                        if recursive {
+                        if opts.recursive {
                             let g = format!("{}/**/*", e.display());
                             if let Ok(sub_it) = glob(&g) {
                                 for sub_e in sub_it.flatten() {
-                                    if !is_excluded(&sub_e) && sub_e.is_file() && matches_ext(&sub_e)
-                                    {
-                                        out.push(abs(&sub_e));
-                                        matched = true;
+                                    if is_excluded(&sub_e, false) {
+                                        continue;
                                     }
+                                    if !sub_e.is_file() || !matches_ext(&sub_e) {
+                                        continue;
+                                    }
+                                    if opts.no_hidden && is_hidden_path(&e, &sub_e) {
+                                        continue;
+                                    }
+                                    if !matches_size(&sub_e, opts.min_size, opts.max_size) {
+                                        continue;
+                                    }
+                                    if let Some(max_d) = opts.max_depth {
+                                        if depth_relative(&e, &sub_e) > max_d {
+                                            continue;
+                                        }
+                                    }
+                                    let a = abs(&sub_e);
+                                    out.push(a.clone());
+                                    explicit.insert(a);
+                                    matched = true;
                                 }
                             }
                         }
-                    } else if e.is_file() && matches_ext(&e) {
-                        out.push(abs(&e));
+                    } else if e.is_file() {
+                        // Literal file paths bypass the extension filter so
+                        // `clipin Cargo.lock -e=rs` still copies Cargo.lock.
+                        if !literal && !matches_ext(&e) {
+                            continue;
+                        }
+                        if opts.no_hidden && !literal && is_hidden_path(current_dir, &e) {
+                            continue;
+                        }
+                        if !matches_size(&e, opts.min_size, opts.max_size) {
+                            continue;
+                        }
+                        let a = abs(&e);
+                        out.push(a.clone());
+                        explicit.insert(a);
                         matched = true;
                     }
                 }
             }
 
             if !matched {
-                if p.is_file() && matches_ext(p) && !is_excluded(p) {
-                    out.push(abs(p));
+                // Fallback for literal paths the globber did not match
+                // (e.g. no wildcard, unusual characters). Literal files
+                // bypass the extension filter and .gitignore.
+                if p.is_file() && !is_excluded(p, true) {
+                    if !matches_size(p, opts.min_size, opts.max_size) {
+                        eprintln!("No files matched: {} (outside --min-size/--max-size)", pat);
+                    } else {
+                        let a = abs(p);
+                        out.push(a.clone());
+                        explicit.insert(a);
+                    }
                 } else {
                     eprintln!("No files matched: {}", pat);
                 }
@@ -877,7 +1065,7 @@ mod pathutil {
         }
         out.sort();
         out.dedup();
-        out
+        (out, explicit)
     }
 
     fn abs(p: &Path) -> String {
@@ -985,14 +1173,30 @@ mod llmfmt {
         (out, count)
     }
 
+    /// True for dependency lockfiles (case-insensitive basename match).
+    /// These are large, machine-generated files that are collapsed by
+    /// default in multi-file bundles unless explicitly requested or
+    /// `--include-lockfiles` is given.
+    pub fn is_lockfile(path: &str) -> bool {
+        // Split on both separators so Windows paths work on any host OS.
+        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        let name = base.to_ascii_lowercase();
+        matches!(name.as_str(),
+            "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml"
+            | "bun.lockb" | "deno.lock" | "composer.lock" | "poetry.lock"
+            | "gemfile.lock" | "go.sum" | "flake.lock" | "uv.lock"
+            | "pipfile.lock" | "mix.lock" | "pubspec.lock"
+            | "terraform.lock.hcl" | "helm.lock")
+    }
+
     pub fn is_generated(path: &str) -> bool {
+        if is_lockfile(path) {
+            return true;
+        }
         let name = std::path::Path::new(path)
             .file_name().and_then(|n| n.to_str()).unwrap_or("")
             .to_ascii_lowercase();
-        matches!(name.as_str(),
-            "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml"
-            | "composer.lock" | "poetry.lock" | "gemfile.lock" | "go.sum")
-            || name.ends_with(".min.js") || name.ends_with(".min.css")
+        name.ends_with(".min.js") || name.ends_with(".min.css")
             || name.ends_with(".map")
     }
 
@@ -1067,18 +1271,37 @@ mod bundle {
         pub manifest: bool,
         pub max_tokens: Option<usize>,
         pub redact: bool,
+        pub include_generated: bool,
+        pub exclude_generated: bool,
+        pub dedupe: bool,
+        pub symbols: bool,
+        pub skip_binary: bool,
+        pub normalize_eol: bool,
+        pub full_paths: bool,
+        pub max_total_bytes: Option<usize>,
+    }
+
+    /// Summary of a bundle build, used for status output, `--dry-run`
+    /// previews and `--verify` checks.
+    pub struct BundleStats {
+        pub included: usize,
+        pub omitted: Vec<String>,
+        pub total_bytes: usize,
+        pub tokens: usize,
+        pub redactions: usize,
     }
 
     pub fn stream_llm_bundle(
         out: &mut String,
         files: &[String],
+        explicit: &std::collections::HashSet<String>,
         current_dir: &Path,
         base_fence: &str,
         is_default_fence: bool,
         trace: bool,
         max_bytes: Option<usize>,
         opts: &BundleOpts,
-    ) {
+    ) -> BundleStats {
         let mut emitted = 0usize;
         let mut omitted: Vec<String> = Vec::new();
         let mut seen_hashes: std::collections::HashMap<String, String> =
@@ -1092,22 +1315,42 @@ mod bundle {
         let out = &mut body;
 
         for f in files {
-            let name = crate::get_relative_name(f, current_dir);
-            if files.len() > 1 && crate::llmfmt::is_generated(f) {
-                omitted.push(format!("{} (generated/lockfile, collapsed)", name));
-                continue;
-            }
-            if let Ok(raw) = fs::read(f) {
-                let hash = crate::llmfmt::sha256_hex(&raw);
-                if let Some(first) = seen_hashes.get(&hash) {
-                    omitted.push(format!("{} (identical to {})", name, first));
+            let name = if opts.full_paths {
+                f.clone()
+            } else {
+                crate::get_relative_name(f, current_dir)
+            };
+            // Lockfiles/generated files are collapsed by default in
+            // multi-file bundles, but never when the user explicitly
+            // requested the file or passed --include-lockfiles. This is
+            // the fix for `clipin Cargo.lock` (or `clipin Cargo.toml
+            // Cargo.lock`) silently dropping Cargo.lock from the text.
+            if crate::llmfmt::is_generated(f) && !opts.include_generated {
+                let is_explicit = explicit.contains(f);
+                if opts.exclude_generated || (!is_explicit && files.len() > 1) {
+                    omitted.push(format!("{} (generated/lockfile, collapsed)", name));
                     continue;
                 }
-                seen_hashes.insert(hash, name.clone());
+            }
+            if opts.dedupe {
+                if let Ok(raw) = fs::read(f) {
+                    let hash = crate::llmfmt::sha256_hex(&raw);
+                    if let Some(first) = seen_hashes.get(&hash) {
+                        omitted.push(format!("{} (identical to {})", name, first));
+                        continue;
+                    }
+                    seen_hashes.insert(hash, name.clone());
+                }
             }
             if let Some(budget) = opts.max_tokens {
                 if crate::llmfmt::est_tokens(out) >= budget {
                     omitted.push(format!("{} (token budget {} reached)", name, budget));
+                    continue;
+                }
+            }
+            if let Some(budget) = opts.max_total_bytes {
+                if out.len() >= budget {
+                    omitted.push(format!("{} (byte budget {} reached)", name, budget));
                     continue;
                 }
             }
@@ -1120,6 +1363,10 @@ mod bundle {
                 })
                 .unwrap_or_default();
             if imgutil::is_image(f) || crate::textutil::is_binary_file(f, &head) {
+                if opts.skip_binary {
+                    omitted.push(format!("{} (binary, skipped via --skip-binary)", name));
+                    continue;
+                }
                 if let Err(e) = crate::onedrive::hydrate(f) {
                     crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
                     continue;
@@ -1130,6 +1377,7 @@ mod bundle {
                             out.push_str("\n\n");
                         }
                         emitted += 1;
+                        total_bytes += raw.len();
                         let fence = if is_default_fence { "```" } else { base_fence };
                         out.push_str(&name);
                         out.push('\n');
@@ -1163,6 +1411,11 @@ mod bundle {
                             0
                         };
 
+                        let content = if opts.normalize_eol {
+                            content.replace("\r\n", "\n")
+                        } else {
+                            content
+                        };
                         let (content, n_redacted) = if opts.redact {
                             crate::llmfmt::scrub_secrets(&content)
                         } else {
@@ -1179,11 +1432,13 @@ mod bundle {
                         ));
                         out.push_str(&name);
                         out.push('\n');
-                        let syms = crate::llmfmt::symbols(&content, 30);
-                        if !syms.is_empty() {
-                            out.push_str("symbols: ");
-                            out.push_str(&syms.join(" | "));
-                            out.push('\n');
+                        if opts.symbols {
+                            let syms = crate::llmfmt::symbols(&content, 30);
+                            if !syms.is_empty() {
+                                out.push_str("symbols: ");
+                                out.push_str(&syms.join(" | "));
+                                out.push('\n');
+                            }
                         }
                         if is_default_fence {
                             for _ in 0..fence_len {
@@ -1247,7 +1502,15 @@ mod bundle {
                 final_out.push('\n');
             }
         }
+        let tokens = crate::llmfmt::est_tokens(&final_out);
         real_out.push_str(&final_out);
+        BundleStats {
+            included: emitted,
+            omitted,
+            total_bytes,
+            tokens,
+            redactions,
+        }
     }
 }
 
@@ -1276,6 +1539,85 @@ struct Cfg {
     max_tokens: Option<usize>,
     paths: Vec<String>,
     cwd: bool,
+    // --- UX / output control (all opt-in; defaults preserve old behaviour)
+    include_lockfiles: bool,
+    exclude_lockfiles: bool,
+    dry_run: bool,
+    print_stdout: bool,
+    output_file: Option<String>,
+    quiet: bool,
+    verbose: bool,
+    version: bool,
+    clear: bool,
+    info: bool,
+    verify: bool,
+    no_hdrop: bool,
+    excludes: Vec<String>,
+    no_gitignore: bool,
+    no_hidden: bool,
+    max_depth: Option<usize>,
+    max_files: Option<usize>,
+    max_bytes: Option<usize>,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    skip_binary: bool,
+    no_dedupe: bool,
+    no_symbols: bool,
+    full_paths: bool,
+    normalize_eol: bool,
+    sort_by: Option<String>,
+    reverse: bool,
+    count_only: bool,
+    size_only: bool,
+}
+
+/// Parse a byte size with optional suffix (`1024`, `1K`, `1KB`, `2M`, `1G`).
+/// Returns `None` on invalid input.
+fn parse_size(s: &str) -> Option<u64> {
+    let t = s.trim().to_ascii_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let (num_part, mult): (&str, u64) = if let Some(n) = t.strip_suffix("gib") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = t.strip_suffix("gb") {
+        (n, 1000 * 1000 * 1000)
+    } else if let Some(n) = t.strip_suffix("g") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = t.strip_suffix("mib") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = t.strip_suffix("mb") {
+        (n, 1000 * 1000)
+    } else if let Some(n) = t.strip_suffix("m") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = t.strip_suffix("kib") {
+        (n, 1024)
+    } else if let Some(n) = t.strip_suffix("kb") {
+        (n, 1000)
+    } else if let Some(n) = t.strip_suffix("k") {
+        (n, 1024)
+    } else if let Some(n) = t.strip_suffix("b") {
+        (n, 1)
+    } else {
+        (t.as_str(), 1)
+    };
+    let n: u64 = num_part.trim().parse().ok()?;
+    Some(n.saturating_mul(mult))
+}
+
+fn format_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0usize;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{} {}", n, UNITS[i])
+    } else {
+        format!("{:.1} {}", v, UNITS[i])
+    }
 }
 
 fn parse() -> Cfg {
@@ -1332,7 +1674,38 @@ fn parse() -> Cfg {
             "--cwd" => c.cwd = true,
             "--lines" => c.line_numbers = true,
             "--no-manifest" => c.no_manifest = true,
+            "--manifest" => c.no_manifest = false,
             "--no-redact" => c.no_redact = true,
+            "--redact" => c.no_redact = false,
+            "--include-lockfiles" | "--include-generated" | "--force" => {
+                c.include_lockfiles = true;
+            }
+            "--exclude-lockfiles" | "--exclude-generated" => {
+                c.exclude_lockfiles = true;
+            }
+            "--dry-run" | "--list" | "--preview" => c.dry_run = true,
+            "--print" | "--stdout" => c.print_stdout = true,
+            "--quiet" | "-q" => c.quiet = true,
+            "--verbose" | "-v" => c.verbose = true,
+            "--version" | "-V" => c.version = true,
+            "--clear" => c.clear = true,
+            "--info" => c.info = true,
+            "--verify" => c.verify = true,
+            "--no-hdrop" | "--text-only" => c.no_hdrop = true,
+            "--no-gitignore" => c.no_gitignore = true,
+            "--no-hidden" => c.no_hidden = true,
+            "--hidden" => c.no_hidden = false,
+            "--skip-binary" => c.skip_binary = true,
+            "--no-dedupe" => c.no_dedupe = true,
+            "--dedupe" => c.no_dedupe = false,
+            "--no-symbols" => c.no_symbols = true,
+            "--symbols" => c.no_symbols = false,
+            "--full-paths" | "--absolute" => c.full_paths = true,
+            "--relative" => c.full_paths = false,
+            "--normalize" | "--normalize-eol" => c.normalize_eol = true,
+            "--reverse" => c.reverse = true,
+            "--count" => c.count_only = true,
+            "--size" => c.size_only = true,
             s if s.starts_with("--max-tokens=") => {
                 c.max_tokens = s[13..].parse().ok();
             }
@@ -1340,7 +1713,15 @@ fn parse() -> Cfg {
                 c.max_tokens = s[13..].parse().ok();
             }
             s if s.starts_with("--fence:") => c.fence = s[8..].to_string(),
+            s if s.starts_with("--fence=") => c.fence = s[8..].to_string(),
             s if s.starts_with("--ext=") => {
+                c.extensions.extend(
+                    s[6..]
+                        .split(',')
+                        .map(|x| x.trim().trim_start_matches('.').to_string()),
+                );
+            }
+            s if s.starts_with("--ext:") => {
                 c.extensions.extend(
                     s[6..]
                         .split(',')
@@ -1354,10 +1735,76 @@ fn parse() -> Cfg {
                         .map(|x| x.trim().trim_start_matches('.').to_string()),
                 );
             }
+            s if s.starts_with("-e:") => {
+                c.extensions.extend(
+                    s[3..]
+                        .split(',')
+                        .map(|x| x.trim().trim_start_matches('.').to_string()),
+                );
+            }
             s if s.starts_with("--fmt:") => {
                 c.fmt_override = Some(s[6..].trim().trim_start_matches('.').to_lowercase());
             }
-            s if s.starts_with("--") => {}
+            s if s.starts_with("--fmt=") => {
+                c.fmt_override = Some(s[6..].trim().trim_start_matches('.').to_lowercase());
+            }
+            s if s.starts_with("--exclude=") => {
+                c.excludes.push(s[10..].to_string());
+            }
+            s if s.starts_with("--exclude:") => {
+                c.excludes.push(s[10..].to_string());
+            }
+            s if s.starts_with("--output=") => {
+                c.output_file = Some(s[9..].to_string());
+            }
+            s if s.starts_with("--output:") => {
+                c.output_file = Some(s[9..].to_string());
+            }
+            s if s.starts_with("-o=") => {
+                c.output_file = Some(s[3..].to_string());
+            }
+            s if s.starts_with("-o:") => {
+                c.output_file = Some(s[3..].to_string());
+            }
+            s if s.starts_with("--max-depth=") => {
+                c.max_depth = s[12..].parse().ok();
+            }
+            s if s.starts_with("--max-depth:") => {
+                c.max_depth = s[12..].parse().ok();
+            }
+            s if s.starts_with("--max-files=") => {
+                c.max_files = s[12..].parse().ok();
+            }
+            s if s.starts_with("--max-files:") => {
+                c.max_files = s[12..].parse().ok();
+            }
+            s if s.starts_with("--max-bytes=") => {
+                c.max_bytes = parse_size(&s[12..]).map(|v| v as usize);
+            }
+            s if s.starts_with("--max-bytes:") => {
+                c.max_bytes = parse_size(&s[12..]).map(|v| v as usize);
+            }
+            s if s.starts_with("--min-size=") => {
+                c.min_size = parse_size(&s[11..]);
+            }
+            s if s.starts_with("--min-size:") => {
+                c.min_size = parse_size(&s[11..]);
+            }
+            s if s.starts_with("--max-size=") => {
+                c.max_size = parse_size(&s[11..]);
+            }
+            s if s.starts_with("--max-size:") => {
+                c.max_size = parse_size(&s[11..]);
+            }
+            s if s.starts_with("--sort=") => {
+                c.sort_by = Some(s[7..].to_ascii_lowercase());
+            }
+            s if s.starts_with("--sort:") => {
+                c.sort_by = Some(s[7..].to_ascii_lowercase());
+            }
+            s if s.starts_with("--") => {
+                eprintln!("Warning: unknown flag '{}' (ignored)", s);
+            }
             s => c.paths.push(s.to_string()),
         }
     }
@@ -1376,22 +1823,68 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     clipin <path(s)> [flags]
     <command> | clipin [--append] [--paths]
 
-  FLAGS
-    --h --help            Show this message
-    --t --trace           Debug trace output
-    --a --append          Append to clipboard
-    --p --paths           Treat piped stdin lines as file paths to bundle/copy
+  MODES
+    --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
+    --tx --text           Alias for --llm
+    --raw                 Use raw text mode (unfenced file contents) + file-drop
+    --f --file / --files  Copy as Explorer file-drop only
+    --names               Copy only file name(s), one per line (text only)
+    --summary             LLM bundle with only the first 128 bytes of each file
     --i --image           Force image mode (ignore extension)
     --b --b64             Encode image/PDF as Base64 text
     --d --data            Encode image/PDF as HTML base64 data URI
-    --f --file / --files  Copy as Explorer file-drop only
-    --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
-    --names               Copy only file name(s), one per line (text only)
-    --summary             LLM bundle with only the first 128 bytes of each file
-    --raw                 Use raw text mode (unfenced file contents) + file-drop
+
+  OUTPUT
+    --a --append          Append to clipboard (prepend existing content)
+    --p --paths           Treat piped stdin lines as file paths to bundle/copy
+    --print --stdout      Print the bundle to stdout instead of the clipboard
+    --output=<file> -o=.. Write the bundle to a file instead of the clipboard
+    --dry-run --list      Preview what would be copied without touching the clipboard
+    --count               Print only the resolved file count
+    --size                Print only the total byte size of resolved files
+    --quiet -q            Suppress status messages (errors still go to stderr)
+    --verbose -v          Show per-file included/omitted details
+    --verify              Read the clipboard back and verify the copy
+    --no-hdrop --text-only  Text only; do not set CF_HDROP (Explorer file-drop)
+    --clear               Clear the clipboard and exit
+    --info                Show current clipboard info and exit
+    --version -V          Show version and exit
+    --h --help            Show this message
+    --t --trace           Debug trace output
+
+  FILTERING
     --r --recursive       Recursive directory expansion
     -e=.., --ext=..       Filter by multiple extensions (comma-separated, e.g., -e=rs,toml)
-    --tx --text           Alias for --llm
+                          Literal file paths always bypass this filter, so
+                          `clipin Cargo.lock -e=rs` still copies Cargo.lock.
+    --exclude=<pattern>   Exclude a path or glob (repeatable; alias for !<pattern>)
+    ![path]               Exclude path or glob pattern (e.g., !obj\)
+    --no-gitignore        Include files ignored by .gitignore
+    --no-hidden           Exclude dotfiles/dotdirs (default includes them)
+    --max-depth=<n>       Limit recursion depth for directory walks
+    --max-files=<n>       Copy at most <n> files
+    --max-bytes=<size>    Stop adding files once the bundle reaches <size> (e.g., 1M)
+    --min-size=<size>     Only include files at least <size> (e.g., 1K)
+    --max-size=<size>     Only include files at most <size> (e.g., 1M)
+    --skip-binary         Omit binary files instead of Base64-encoding them
+    --sort=<order>        Sort files: name (default) | size | mtime
+    --reverse             Reverse the file order
+
+  LOCKFILES / GENERATED FILES
+    Lockfiles (Cargo.lock, package-lock.json, ...) and minified files are
+    collapsed in multi-file bundles by default, but a lockfile you name
+    explicitly is always included:
+      clipin Cargo.lock                 # always works
+      clipin Cargo.toml Cargo.lock      # both included
+      clipin . -r                       # Cargo.lock collapsed (listed as omitted)
+    --include-lockfiles --include-generated --force
+                          Include lockfiles/generated files even when
+                          discovered via recursion
+    --exclude-lockfiles --exclude-generated
+                          Exclude lockfiles/generated files even when
+                          explicitly requested
+
+  BUNDLE FORMAT
     --fmt:<ext>           Override declared MIME type for --data output
                             (png | jpg | bmp | gif | tif) — label only, does
                             not re-encode pixel data
@@ -1400,7 +1893,24 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --no-manifest         Omit the bundle manifest header
     --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
-    ![path]               Exclude path or glob pattern (e.g., !obj\)
+    --no-dedupe           Include identical files instead of deduping them
+    --no-symbols          Omit the per-file symbol index
+    --full-paths --absolute  Use absolute paths in bundle headers
+    --normalize --normalize-eol  Convert CRLF to LF in bundled text
+
+  EXAMPLES
+    clipin src\ -r -e=rs,toml      # Recursively bundle Rust and TOML files
+    clipin Cargo.lock              # Copy Cargo.lock as an LLM fenced block
+    clipin Cargo.toml Cargo.lock   # Both files included (explicit lockfile)
+    clipin . -r --include-lockfiles  # Include lockfiles found by recursion
+    clipin . -r --dry-run          # Preview what would be copied
+    clipin notes.md --print        # Print the bundle to stdout
+    clipin report.pdf spec.docx -f # Two files -> Explorer file-drop
+    clipin a.txt b.txt --names     # Copy only "a.txt\nb.txt" to the clipboard
+    clipin logo.png --b64          # Image as a Base64 string
+    clipin logo.png --data         # Image as an HTML data URI
+    clipin diagram.png             # Raw image onto the clipboard
+    git log --oneline -20 | clipin # Pipe text to the clipboard
 "#;
 
 fn set_text_or_die(s: &str) {
@@ -1414,6 +1924,57 @@ fn set_text_and_files_or_die(s: &str, files: &[String]) {
     if let Err(e) = clipboard::set_text_and_files(s, files) {
         eprintln!("Error: {}", e);
         process::exit(1);
+    }
+}
+
+/// Print a status line unless `--quiet` is set.
+fn status(quiet: bool, msg: &str) {
+    if !quiet {
+        println!("{}", msg);
+    }
+}
+
+/// Write `text` to the requested sink: stdout (`--print`), a file
+/// (`--output`), or the clipboard. Returns `true` if the clipboard was
+/// written (so callers can run `--verify`).
+fn emit_text(text: &str, files: &[String], cfg: &Cfg) -> bool {
+    if cfg.print_stdout {
+        println!("{}", text);
+        return false;
+    }
+    if let Some(out_path) = &cfg.output_file {
+        if let Err(e) = fs::write(out_path, text) {
+            eprintln!("Error writing {}: {}", out_path, e);
+            process::exit(1);
+        }
+        status(cfg.quiet, &format!("Bundle written to {}.", out_path));
+        return false;
+    }
+    if cfg.no_hdrop {
+        set_text_or_die(text);
+    } else {
+        set_text_and_files_or_die(text, files);
+    }
+    true
+}
+
+/// Read the clipboard back and check it matches what we just wrote.
+fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool) {
+    let (text, files) = clipboard::get_snapshot();
+    let text_ok = text == expected_text;
+    let mut got = files.clone();
+    let mut want = expected_files.to_vec();
+    got.sort();
+    want.sort();
+    let files_ok = got == want;
+    if text_ok && files_ok {
+        status(quiet, "Verified: clipboard matches.");
+    } else {
+        eprintln!(
+            "Warning: clipboard verification failed (text: {}, files: {}).",
+            if text_ok { "ok" } else { "mismatch" },
+            if files_ok { "ok" } else { "mismatch" }
+        );
     }
 }
 
@@ -1437,22 +1998,54 @@ pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
 fn main() {
     let mut cfg = parse();
 
+    if cfg.version {
+        println!("clipin {}", VERSION);
+        process::exit(0);
+    }
+
+    if cfg.clear {
+        clipboard::clear();
+        status(cfg.quiet, "Clipboard cleared.");
+        process::exit(0);
+    }
+
+    if cfg.info {
+        let (text, files) = clipboard::get_snapshot();
+        println!("Clipboard info:");
+        println!("  text: {} chars, {} lines", text.chars().count(), if text.is_empty() { 0 } else { text.split('\n').count() });
+        println!("  files: {} file(s)", files.len());
+        for f in &files {
+            println!("    {}", f);
+        }
+        if !text.is_empty() {
+            let preview: String = text.chars().take(200).collect();
+            println!("  preview: {}", preview.replace('\n', "\\n"));
+        }
+        process::exit(0);
+    }
+
     if cfg.cwd {
         let current_dir: PathBuf = env::current_dir().unwrap();
         let s = current_dir.to_string_lossy().to_string();
 
+        let mut out = String::new();
         if cfg.append {
-            let mut cur = clipboard::get_text().unwrap_or_default();
+            let cur = clipboard::get_text().unwrap_or_default();
             if !cur.is_empty() {
-                cur.push('\n');
+                out.push_str(&cur);
+                out.push('\n');
             }
-            cur.push_str(&s);
-            set_text_or_die(&cur);
-        } else {
-            set_text_or_die(&s);
         }
-
-        println!("Current directory placed on clipboard.");
+        out.push_str(&s);
+        if cfg.dry_run {
+            println!("{}", out);
+            process::exit(0);
+        }
+        let wrote_clip = emit_text(&out, &[], &cfg);
+        if cfg.verify && wrote_clip {
+            verify_clipboard(&out, &[], cfg.quiet);
+        }
+        status(cfg.quiet, "Current directory placed on clipboard.");
         process::exit(0);
     }
 
@@ -1498,9 +2091,20 @@ fn main() {
                 }
             }
             parts.push_str(trimmed);
-            set_text_or_die(&parts);
             total_lines += line_count;
-            println!("({} line(s)) placed on clipboard.", total_lines);
+            if cfg.dry_run {
+                println!("({} line(s)) would be placed on clipboard.", total_lines);
+                if !parts.is_empty() {
+                    let preview: String = parts.chars().take(500).collect();
+                    println!("--- preview ---\n{}", preview);
+                }
+                process::exit(0);
+            }
+            let wrote_clip = emit_text(&parts, &[], &cfg);
+            if cfg.verify && wrote_clip {
+                verify_clipboard(&parts, &[], cfg.quiet);
+            }
+            status(cfg.quiet, &format!("({} line(s)) placed on clipboard.", total_lines));
             process::exit(0);
         }
     }
@@ -1515,9 +2119,90 @@ fn main() {
     // RESOLVE PATHS
     // -----------------------------------------------------------------------
     let current_dir = env::current_dir().unwrap_or_default();
-    let files = pathutil::expand(&cfg.paths, cfg.recursive, &cfg.extensions, &current_dir);
+    let expand_opts = pathutil::ExpandOpts {
+        recursive: cfg.recursive,
+        exts: cfg.extensions.clone(),
+        no_gitignore: cfg.no_gitignore,
+        no_hidden: cfg.no_hidden,
+        max_depth: cfg.max_depth,
+        exclude_patterns: cfg.excludes.clone(),
+        min_size: cfg.min_size,
+        max_size: cfg.max_size,
+        include_lockfiles: cfg.include_lockfiles,
+    };
+    let (mut files, explicit) = pathutil::expand(&cfg.paths, &expand_opts, &current_dir);
+
+    // Sort / reverse / truncate / exclude-lockfiles (all opt-in).
+    if let Some(order) = cfg.sort_by.clone() {
+        match order.as_str() {
+            "size" => files.sort_by_key(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0)),
+            "mtime" => files.sort_by_key(|f| {
+                fs::metadata(f)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            }),
+            _ => {}
+        }
+    }
+    if cfg.reverse {
+        files.reverse();
+    }
+    if let Some(max_n) = cfg.max_files {
+        if files.len() > max_n {
+            if !cfg.quiet {
+                eprintln!("Warning: truncating to {} file(s) (--max-files).", max_n);
+            }
+            files.truncate(max_n);
+        }
+    }
+    if cfg.exclude_lockfiles {
+        if cfg.include_lockfiles && !cfg.quiet {
+            eprintln!("Warning: both --include-lockfiles and --exclude-lockfiles given; --exclude-lockfiles wins.");
+        }
+        files.retain(|f| !llmfmt::is_generated(f));
+    }
+
     let count = files.len();
     tr(cfg.trace, "RESOLVE", &format!("{} file(s)", count));
+
+    if cfg.count_only {
+        println!("{}", count);
+        process::exit(0);
+    }
+    if cfg.size_only {
+        let total: u64 = files
+            .iter()
+            .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        println!("{}", total);
+        process::exit(0);
+    }
+
+    if cfg.verbose && !cfg.quiet {
+        println!("{} file(s):", count);
+        for f in &files {
+            let sz = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+            let tag = if explicit.contains(f) { " (explicit)" } else { "" };
+            println!("  {} ({} bytes){}", get_relative_name(f, &current_dir), sz, tag);
+        }
+    }
+
+    if files.is_empty() {
+        eprintln!("Error: no files matched.");
+        if !cfg.extensions.is_empty() {
+            eprintln!("  Hint: check the -e=/--ext= filter (literal file paths bypass it).");
+        }
+        if !cfg.no_gitignore {
+            eprintln!("  Hint: try --no-gitignore to include gitignored files.");
+        }
+        if !cfg.include_lockfiles {
+            eprintln!("  Hint: try --include-lockfiles to include lockfiles/generated files.");
+        }
+        if cfg.min_size.is_some() || cfg.max_size.is_some() {
+            eprintln!("  Hint: check --min-size/--max-size filters.");
+        }
+        process::exit(1);
+    }
 
     // -----------------------------------------------------------------------
     // FILE NAMES ONLY (--names): basenames, one per line, text only (no CF_HDROP)
@@ -1540,8 +2225,15 @@ fn main() {
             }
         }
         out.push_str(&names.join("\n"));
-        set_text_or_die(&out);
-        println!("{} file name(s) placed on clipboard.", names.len());
+        if cfg.dry_run {
+            println!("{}", out);
+            process::exit(0);
+        }
+        let wrote_clip = emit_text(&out, &[], &cfg);
+        if cfg.verify && wrote_clip {
+            verify_clipboard(&out, &[], cfg.quiet);
+        }
+        status(cfg.quiet, &format!("{} file name(s) placed on clipboard.", names.len()));
         process::exit(0);
     }
 
@@ -1557,24 +2249,51 @@ fn main() {
             existing_files.dedup();
             list = existing_files;
         }
+        if cfg.dry_run {
+            println!("{} file(s) would be placed on clipboard as Explorer file-drop.", list.len());
+            for f in &list {
+                println!("  {}", get_relative_name(f, &current_dir));
+            }
+            process::exit(0);
+        }
+        if cfg.print_stdout {
+            for f in &list {
+                println!("{}", f);
+            }
+            process::exit(0);
+        }
+        if let Some(out_path) = &cfg.output_file {
+            let text = list.join("\n");
+            if let Err(e) = fs::write(out_path, &text) {
+                eprintln!("Error writing {}: {}", out_path, e);
+                process::exit(1);
+            }
+            status(cfg.quiet, &format!("{} file(s) written to {}.", list.len(), out_path));
+            process::exit(0);
+        }
         if let Err(e) = clipboard::set_file_drop(&list) {
             eprintln!("Error: {}", e);
             process::exit(1);
         }
-        println!(
-            "{} file(s) placed on clipboard as Explorer file-drop.",
-            list.len()
-        );
+        if cfg.verify {
+            verify_clipboard("", &list, cfg.quiet);
+        }
+        status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", list.len()));
         process::exit(0);
     }
 
-    // Capture existing clipboard text & files for append
+    // Capture existing clipboard text & files for append. Only clear the
+    // clipboard when we are actually about to write to it (not for
+    // --dry-run/--print/--output).
+    let writing_to_clipboard = !cfg.dry_run && !cfg.print_stdout && cfg.output_file.is_none();
     let (clip_seed, drop_files) = if cfg.append {
         let (existing_text, mut existing_files) = clipboard::get_snapshot();
         existing_files.extend(files.iter().cloned());
         existing_files.sort();
         existing_files.dedup();
-        clipboard::clear();
+        if writing_to_clipboard {
+            clipboard::clear();
+        }
         (existing_text, existing_files)
     } else {
         (String::new(), files.clone())
@@ -1594,9 +2313,10 @@ fn main() {
         if cfg.summary {
             out.push_str("This is only the first 128 bytes of the file contents\n\n");
         }
-        bundle::stream_llm_bundle(
+        let stats = bundle::stream_llm_bundle(
             &mut out,
             &files,
+            &explicit,
             &current_dir,
             &cfg.fence,
             is_default,
@@ -1607,17 +2327,56 @@ fn main() {
                 manifest: !cfg.no_manifest,
                 max_tokens: cfg.max_tokens,
                 redact: !cfg.no_redact,
+                include_generated: cfg.include_lockfiles,
+                exclude_generated: cfg.exclude_lockfiles,
+                dedupe: !cfg.no_dedupe,
+                symbols: !cfg.no_symbols,
+                skip_binary: cfg.skip_binary,
+                normalize_eol: cfg.normalize_eol,
+                full_paths: cfg.full_paths,
+                max_total_bytes: cfg.max_bytes,
             },
         );
-        let trimmed = out.trim_end_matches(['\r', '\n']);
-        set_text_and_files_or_die(trimmed, &drop_files);
+        let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
+        if cfg.dry_run {
+            println!("Dry run: {} file(s) would be copied ({} included, {} omitted).", count, stats.included, stats.omitted.len());
+            println!("  {} bytes, ~{} tokens, {} secret(s) redacted", stats.total_bytes, stats.tokens, stats.redactions);
+            if !stats.omitted.is_empty() {
+                println!("  omitted:");
+                for o in &stats.omitted {
+                    println!("    - {}", o);
+                }
+            }
+            let preview: String = trimmed.chars().take(1000).collect();
+            println!("--- preview (first 1000 chars) ---\n{}", preview);
+            process::exit(0);
+        }
+        let wrote_clip = emit_text(&trimmed, &drop_files, &cfg);
+        if cfg.verify && wrote_clip {
+            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
+            verify_clipboard(&trimmed, verify_files, cfg.quiet);
+        }
+        // Warn when lockfiles were collapsed so users know how to include them.
+        if !cfg.quiet && !cfg.include_lockfiles {
+            let collapsed = stats.omitted.iter().filter(|o| o.contains("generated/lockfile")).count();
+            if collapsed > 0 {
+                eprintln!("Note: {} lockfile(s)/generated file(s) collapsed. Use --include-lockfiles to include them, or name them explicitly.", collapsed);
+            }
+        }
+        if cfg.verbose && !cfg.quiet {
+            println!("  included: {}, omitted: {}, {} bytes, ~{} tokens", stats.included, stats.omitted.len(), stats.total_bytes, stats.tokens);
+            for o in &stats.omitted {
+                println!("    omitted: {}", o);
+            }
+        }
         if cfg.summary {
-            println!(
-                "Summary bundle (first 128 bytes, {} file(s)) placed on clipboard.",
-                count
-            );
+            status(cfg.quiet, &format!("Summary bundle (first 128 bytes, {} file(s)) placed on clipboard.", count));
+        } else if cfg.print_stdout {
+            status(cfg.quiet, &format!("LLM bundle ({} file(s)) printed to stdout.", count));
+        } else if cfg.output_file.is_some() {
+            // emit_text already reported the write.
         } else {
-            println!("LLM bundle ({} file(s)) placed on clipboard.", count);
+            status(cfg.quiet, &format!("LLM bundle ({} file(s)) placed on clipboard.", count));
         }
         process::exit(0);
     }
@@ -1637,6 +2396,10 @@ fn main() {
             }
             let head = fs::read(f).unwrap_or_default();
             if textutil::is_binary_file(f, &head) {
+                if cfg.skip_binary {
+                    tr(cfg.trace, "RAW", &format!("skip binary {}", f));
+                    continue;
+                }
                 // PDFs/binary: Base64 text + CF_HDROP, never decoded as text.
                 let mut b64 = String::new();
                 imgutil::push_base64(&mut b64, &head);
@@ -1646,6 +2409,11 @@ fn main() {
             match Ok::<String, io::Error>(textutil::decode_bytes(&head)) {
                 Ok(content) => {
                     tr(cfg.trace, "RAW", &format!("{} chars from {}", content.len(), f));
+                    let content = if cfg.normalize_eol {
+                        content.replace("\r\n", "\n")
+                    } else {
+                        content
+                    };
                     if !content.is_empty() {
                         buf.push(content);
                     }
@@ -1654,15 +2422,39 @@ fn main() {
             }
         }
         let joined = buf.join("\n");
+        if cfg.dry_run {
+            println!("Dry run: {} raw text file(s) would be copied ({} chars).", count, joined.len());
+            let preview: String = joined.chars().take(1000).collect();
+            println!("--- preview (first 1000 chars) ---\n{}", preview);
+            process::exit(0);
+        }
         if !joined.is_empty() {
-            set_text_and_files_or_die(&joined, &drop_files);
-            println!("{} raw text file(s) placed on clipboard.", count);
+            let wrote_clip = emit_text(&joined, &drop_files, &cfg);
+            if cfg.verify && wrote_clip {
+                let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
+                verify_clipboard(&joined, verify_files, cfg.quiet);
+            }
+            status(cfg.quiet, &format!("{} raw text file(s) placed on clipboard.", count));
         } else if !drop_files.is_empty() {
-            if let Err(e) = clipboard::set_file_drop(&drop_files) {
+            if cfg.print_stdout {
+                for f in &drop_files {
+                    println!("{}", f);
+                }
+            } else if let Some(out_path) = &cfg.output_file {
+                if let Err(e) = fs::write(out_path, drop_files.join("\n")) {
+                    eprintln!("Error writing {}: {}", out_path, e);
+                    process::exit(1);
+                }
+                status(cfg.quiet, &format!("{} file(s) written to {}.", count, out_path));
+            } else if let Err(e) = clipboard::set_file_drop(&drop_files) {
                 eprintln!("Error: {}", e);
                 process::exit(1);
+            } else {
+                if cfg.verify {
+                    verify_clipboard("", &drop_files, cfg.quiet);
+                }
+                status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", count));
             }
-            println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
         } else {
             eprintln!("Clipboard is empty.");
         }
@@ -1698,8 +2490,16 @@ fn main() {
             out.push('\n');
         }
         imgutil::push_base64(&mut out, &data);
-        set_text_and_files_or_die(&out, &drop_files);
-        println!("File placed on clipboard as Base64.");
+        if cfg.dry_run {
+            println!("Dry run: {} would be copied as Base64 ({} chars).", get_relative_name(&file, &current_dir), out.len());
+            process::exit(0);
+        }
+        let wrote_clip = emit_text(&out, &drop_files, &cfg);
+        if cfg.verify && wrote_clip {
+            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
+            verify_clipboard(&out, verify_files, cfg.quiet);
+        }
+        status(cfg.quiet, "File placed on clipboard as Base64.");
         process::exit(0);
     }
 
@@ -1714,21 +2514,60 @@ fn main() {
         out.push_str(mime_str);
         out.push_str(";base64,");
         imgutil::push_base64(&mut out, &data);
-        set_text_and_files_or_die(&out, &drop_files);
-        println!("File placed on clipboard as HTML Base64 data URI.");
+        if cfg.dry_run {
+            println!("Dry run: {} would be copied as data URI ({} chars).", get_relative_name(&file, &current_dir), out.len());
+            process::exit(0);
+        }
+        let wrote_clip = emit_text(&out, &drop_files, &cfg);
+        if cfg.verify && wrote_clip {
+            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
+            verify_clipboard(&out, verify_files, cfg.quiet);
+        }
+        status(cfg.quiet, "File placed on clipboard as HTML Base64 data URI.");
         process::exit(0);
     }
 
     if textutil::is_binary_file(&file, &data) && !imgutil::is_image(&file) {
         // PDF/binary with no encoding flag: file-drop only.
+        if cfg.dry_run {
+            println!("Dry run: {} file(s) would be placed on clipboard as Explorer file-drop.", count);
+            process::exit(0);
+        }
+        if cfg.print_stdout {
+            for f in &drop_files {
+                println!("{}", f);
+            }
+            process::exit(0);
+        }
+        if let Some(out_path) = &cfg.output_file {
+            if let Err(e) = fs::write(out_path, drop_files.join("\n")) {
+                eprintln!("Error writing {}: {}", out_path, e);
+                process::exit(1);
+            }
+            status(cfg.quiet, &format!("{} file(s) written to {}.", count, out_path));
+            process::exit(0);
+        }
         if let Err(e) = clipboard::set_file_drop(&drop_files) {
             eprintln!("Error: {}", e);
             process::exit(1);
         }
-        println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
+        if cfg.verify {
+            verify_clipboard("", &drop_files, cfg.quiet);
+        }
+        status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", count));
         process::exit(0);
     }
 
+    if cfg.dry_run {
+        println!("Dry run: {} would be copied as raw image.", get_relative_name(&file, &current_dir));
+        process::exit(0);
+    }
+    if cfg.print_stdout || cfg.output_file.is_some() {
+        eprintln!("Warning: --print/--output cannot render a raw image; copying to clipboard instead. Use --b64 or --data for text output.");
+    }
+    if cfg.verify {
+        eprintln!("Warning: --verify is not supported for raw images; skipping verification.");
+    }
     let ps = format!(
         "Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \
          $b=[System.Drawing.Image]::FromFile('{}'); \
@@ -1739,7 +2578,7 @@ fn main() {
         .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &ps])
         .status()
     {
-        Ok(s) if s.success() => println!("Image placed on clipboard."),
+        Ok(s) if s.success() => status(cfg.quiet, "Image placed on clipboard."),
         _ => {
             eprintln!("Error: raw-image clipboard requires PowerShell fallback (unavailable).");
             process::exit(1);
@@ -1749,7 +2588,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
+    use super::llmfmt::{est_tokens, is_generated, is_lockfile, scrub_secrets, symbols, with_line_numbers};
     use super::textutil::{decode_bytes, is_binary_file};
+    use super::{format_bytes, parse_size};
 
     #[test]
     fn decodes_utf16le_bom() {
@@ -1771,5 +2612,75 @@ mod tests {
         assert!(is_binary_file("a.pdf", b"%PDF-1.7"));
         assert!(is_binary_file("a.bin", b"%PDF-1.7"));
         assert!(!is_binary_file("a.txt", "héllo".as_bytes()));
+    }
+
+    #[test]
+    fn cargo_lock_is_generated_case_insensitive() {
+        assert!(is_lockfile("Cargo.lock"));
+        assert!(is_lockfile("cargo.lock"));
+        assert!(is_lockfile(r"C:\proj\Cargo.lock"));
+        assert!(is_generated("Cargo.lock"));
+        assert!(is_generated("CARGO.LOCK"));
+        assert!(is_generated("package-lock.json"));
+        assert!(is_generated("yarn.lock"));
+        assert!(is_generated("pnpm-lock.yaml"));
+        assert!(is_generated("flake.lock"));
+        assert!(is_generated("uv.lock"));
+        assert!(is_generated("go.sum"));
+        assert!(is_generated("app.min.js"));
+        assert!(is_generated("app.min.css"));
+        assert!(is_generated("app.js.map"));
+        assert!(!is_generated("Cargo.toml"));
+        assert!(!is_generated("src/main.rs"));
+        assert!(!is_lockfile("Cargo.toml"));
+    }
+
+    #[test]
+    fn parse_size_suffixes() {
+        assert_eq!(parse_size("1024"), Some(1024));
+        assert_eq!(parse_size("1K"), Some(1024));
+        assert_eq!(parse_size("1KB"), Some(1000));
+        assert_eq!(parse_size("2M"), Some(2 * 1024 * 1024));
+        assert_eq!(parse_size("1G"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_size("500B"), Some(500));
+        assert_eq!(parse_size("bogus"), None);
+        assert_eq!(parse_size(""), None);
+    }
+
+    #[test]
+    fn format_bytes_human() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn token_estimate_grows_with_text() {
+        assert!(est_tokens("") == 0);
+        assert!(est_tokens("hello world") >= 2);
+        assert!(est_tokens("hello world hello world") > est_tokens("hello world"));
+    }
+
+    #[test]
+    fn scrub_redacts_secrets() {
+        let (out, n) = scrub_secrets("api_key = sk-1234567890abcdef\nhello\n");
+        assert_eq!(n, 1);
+        assert!(out.contains("[REDACTED]"));
+        assert!(out.contains("hello"));
+        let (out2, n2) = scrub_secrets("hello world\n");
+        assert_eq!(n2, 0);
+        assert_eq!(out2, "hello world\n");
+    }
+
+    #[test]
+    fn symbols_and_line_numbers() {
+        let text = "fn main() {}\nstruct Foo;\nlet x = 1;\n";
+        let syms = symbols(text, 30);
+        assert!(syms.iter().any(|s| s.contains("fn main")));
+        assert!(syms.iter().any(|s| s.contains("struct Foo")));
+        let numbered = with_line_numbers("a\nb");
+        assert!(numbered.contains("1 | a"));
+        assert!(numbered.contains("2 | b"));
     }
 }
