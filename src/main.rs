@@ -1222,7 +1222,7 @@ mod pathutil {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe, secret scrubbing,
+// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe,
 // token estimate/budget, symbol index, explicit omissions.
 // ---------------------------------------------------------------------------
 mod llmfmt {
@@ -1283,36 +1283,6 @@ mod llmfmt {
         h.iter().map(|x| format!("{:08x}", x)).collect()
     }
 
-    /// Redact common secret shapes. Returns (text, redaction count).
-    pub fn scrub_secrets(text: &str) -> (String, usize) {
-        let mut count = 0usize;
-        let mut out = String::with_capacity(text.len());
-        for line in text.split_inclusive('\n') {
-            let lower = line.to_ascii_lowercase();
-            let mut redacted: Option<String> = None;
-            for marker in ["sk-", "ghp_", "github_pat_", "akia", "xoxb-", "xoxp-",
-                           "bearer ", "api_key", "api-key", "apikey", "password",
-                           "passwd", "secret", "private_key", "-----begin"] {
-                if let Some(pos) = lower.find(marker) {
-                    // Only scrub when a plausible value follows.
-                    let tail = &line[pos + marker.len()..];
-                    let value: String = tail.chars()
-                        .skip_while(|c| matches!(c, ' ' | '=' | ':' | '"' | '\''))
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
-                        .collect();
-                    if value.len() >= 8 {
-                        let keep = pos + marker.len();
-                        redacted = Some(format!("{}[REDACTED]\n", &line[..keep]));
-                        count += 1;
-                        break;
-                    }
-                }
-            }
-            out.push_str(redacted.as_deref().unwrap_or(line));
-        }
-        (out, count)
-    }
-
     /// True for dependency lockfiles (case-insensitive basename match).
     /// These are large, machine-generated files that are collapsed by
     /// default in multi-file bundles unless explicitly requested or
@@ -1355,6 +1325,8 @@ mod llmfmt {
         pub end: usize,
         pub depth: usize,
         pub doc: Option<String>,
+        /// Meaningful attributes such as `cfg(windows)` or `test`, comma-joined.
+        pub attrs: String,
     }
 
     const KEYWORDS: &[(&str, &str)] = &[
@@ -1554,30 +1526,64 @@ mod llmfmt {
         found
     }
 
+    /// Keep only attributes that change what a declaration means: `cfg(...)` and `test`.
+    fn attr_tag(trimmed: &str) -> Option<String> {
+        let body = trimmed
+            .strip_prefix("#[")
+            .or_else(|| trimmed.strip_prefix("#!["))?;
+        let body = body.rfind(']').map(|i| &body[..i]).unwrap_or(body).trim();
+        if body == "test" || body.starts_with("cfg(") {
+            Some(body.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn extract_symbols(text: &str, ext: &str) -> Vec<Sym> {
         let lines: Vec<&str> = text.lines().collect();
         let python = ext.eq_ignore_ascii_case("py");
         let mut out = Vec::new();
         let mut depth = 0usize;
+        // Line spans (1-based, inclusive) of function bodies. Declarations inside
+        // them are locals, not part of the file's index, so they are skipped.
+        let mut bodies: Vec<(usize, usize)> = Vec::new();
+        // Attributes waiting for the declaration they belong to.
+        let mut attrs: Vec<String> = Vec::new();
         for (i, raw) in lines.iter().enumerate() {
             let trimmed = raw.trim_start();
             let indent = raw.len() - trimmed.len();
             let cur_depth = if python { indent / 4 } else { depth };
-            if let Some((kind, name)) = decl_kind_name(trimmed) {
-                let end = if python {
-                    python_end(&lines, i, indent)
-                } else {
-                    brace_end(&lines, i)
-                };
-                out.push(Sym {
-                    kind,
-                    name,
-                    sig: signature(trimmed),
-                    line: i + 1,
-                    end,
-                    depth: cur_depth.min(8),
-                    doc: doc_above(&lines, i),
-                });
+            let line_no = i + 1;
+            if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
+                if let Some(tag) = attr_tag(trimmed) {
+                    attrs.push(tag);
+                }
+            } else if let Some((kind, name)) = decl_kind_name(trimmed) {
+                let inside = bodies.iter().any(|&(s, e)| line_no > s && line_no <= e);
+                if !inside {
+                    let end = if python {
+                        python_end(&lines, i, indent)
+                    } else {
+                        brace_end(&lines, i)
+                    };
+                    // A bodyless one-line declaration (`fn f();`) has no span to hide.
+                    if kind == "fn" && end > line_no {
+                        bodies.push((line_no, end));
+                    }
+                    out.push(Sym {
+                        kind,
+                        name,
+                        sig: signature(trimmed),
+                        line: line_no,
+                        end,
+                        depth: cur_depth.min(8),
+                        doc: doc_above(&lines, i),
+                        attrs: attrs.join(", "),
+                    });
+                }
+                attrs.clear();
+            } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
+                attrs.clear();
             }
             if !python {
                 let (o, c) = brace_net(raw);
@@ -1589,6 +1595,7 @@ mod llmfmt {
 
     /// Render symbols at a detail level: 1 = names, 2 = signatures, 3 = full
     /// (adds doc summary and line span). Returns (text, matching count).
+    /// Output is an outline: nesting is shown by indenting the whole row.
     pub fn render_symbols(syms: &[Sym], level: u8, max: usize, kinds: &[String]) -> (String, usize) {
         let picked: Vec<&Sym> = syms
             .iter()
@@ -1601,21 +1608,43 @@ mod llmfmt {
         }
         let lw = shown.iter().map(|s| s.line.to_string().len()).max().unwrap_or(1);
         let kw = shown.iter().map(|s| s.kind.len()).max().unwrap_or(2);
+        // Columns before the text of a row: "  L" + line number + "  ".
+        let pad = " ".repeat(lw + 5);
         let mut out = String::new();
+
+        let mut counts: Vec<(&str, usize)> = Vec::new();
+        for s in &picked {
+            match counts.iter().position(|c| c.0 == s.kind) {
+                Some(i) => counts[i].1 += 1,
+                None => counts.push((s.kind, 1)),
+            }
+        }
+        let summary: Vec<String> = counts.iter().map(|(k, n)| format!("{} {}", k, n)).collect();
+        out.push_str(&format!("  by kind: {}\n", summary.join(", ")));
+
         for s in shown {
             let ind = "  ".repeat(s.depth);
-            let ln = format!("L{:>w$}", s.line, w = lw);
-            if level <= 1 {
-                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.name, kw = kw));
+            let tag = if s.attrs.is_empty() {
+                String::new()
             } else {
-                out.push_str(&format!("  {}  {:<kw$}  {}{}\n", ln, s.kind, ind, s.sig, kw = kw));
+                format!("  [{}]", s.attrs)
+            };
+            if level <= 1 {
+                out.push_str(&format!(
+                    "  L{:>w$}  {}{:<kw$} {}{}\n",
+                    s.line, ind, s.kind, s.name, tag, w = lw, kw = kw
+                ));
+            } else {
+                out.push_str(&format!("  L{:>w$}  {}{}{}\n", s.line, ind, s.sig, tag, w = lw));
                 if level >= 3 {
                     if let Some(d) = &s.doc {
-                        out.push_str(&format!("        doc: {}\n", d));
+                        out.push_str(&format!("{}{}  doc: {}\n", pad, ind, d));
                     }
                     let n = s.end - s.line + 1;
                     out.push_str(&format!(
-                        "        lines {}-{} ({} line{})\n",
+                        "{}{}  lines {}-{} ({} line{})\n",
+                        pad,
+                        ind,
                         s.line,
                         s.end,
                         n,
@@ -1688,7 +1717,6 @@ mod bundle {
         pub line_numbers: bool,
         pub manifest: bool,
         pub max_tokens: Option<usize>,
-        pub redact: bool,
         pub include_generated: bool,
         pub exclude_generated: bool,
         pub dedupe: bool,
@@ -1706,7 +1734,6 @@ mod bundle {
         pub omitted: Vec<String>,
         pub total_bytes: usize,
         pub tokens: usize,
-        pub redactions: usize,
     }
 
     pub fn stream_llm_bundle(
@@ -1726,7 +1753,6 @@ mod bundle {
             std::collections::HashMap::new();
         let mut manifest_rows: Vec<String> = Vec::new();
         let mut total_bytes = 0usize;
-        let mut redactions = 0usize;
         // Body is built separately so the manifest can head the bundle.
         let mut body = String::new();
         let real_out = out;
@@ -1838,12 +1864,6 @@ mod bundle {
                         } else {
                             content
                         };
-                        let (content, n_redacted) = if opts.redact {
-                            crate::llmfmt::scrub_secrets(&content)
-                        } else {
-                            (content, 0)
-                        };
-                        redactions += n_redacted;
                         let lines = content.lines().count();
                         total_bytes += content.len();
                         manifest_rows.push(format!(
@@ -1908,12 +1928,9 @@ mod bundle {
         if opts.manifest {
             final_out.push_str("# clipin bundle\n");
             final_out.push_str(&format!(
-                "files: {} included, {} omitted | {} bytes | ~{} tokens{}\n",
+                "files: {} included, {} omitted | {} bytes | ~{} tokens\n",
                 emitted, omitted.len(), total_bytes,
                 crate::llmfmt::est_tokens(&body),
-                if redactions > 0 {
-                    format!(" | {} secret(s) redacted", redactions)
-                } else { String::new() }
             ));
             for row in &manifest_rows {
                 final_out.push_str(row);
@@ -1937,7 +1954,6 @@ mod bundle {
             omitted,
             total_bytes,
             tokens,
-            redactions,
         }
     }
 }
@@ -1963,7 +1979,6 @@ struct Cfg {
     extensions: Vec<String>,
     line_numbers: bool,
     no_manifest: bool,
-    no_redact: bool,
     max_tokens: Option<usize>,
     paths: Vec<String>,
     cwd: bool,
@@ -2110,8 +2125,6 @@ fn parse() -> Cfg {
             "--lines" => c.line_numbers = true,
             "--no-manifest" => c.no_manifest = true,
             "--manifest" => c.no_manifest = false,
-            "--no-redact" => c.no_redact = true,
-            "--redact" => c.no_redact = false,
             "--include-lockfiles" | "--include-generated" | "--force" => {
                 c.include_lockfiles = true;
             }
@@ -2383,7 +2396,6 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --fence:<chars>       Fence marker series (default: 3 backticks)
     --lines               Number lines inside each fenced block
     --no-manifest         Omit the bundle manifest header
-    --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
     --no-dedupe           Include identical files instead of deduping them
     SYMBOLS (declarations only; file contents are not included)
@@ -2829,7 +2841,6 @@ fn main() {
                 line_numbers: cfg.line_numbers,
                 manifest: !cfg.no_manifest,
                 max_tokens: cfg.max_tokens,
-                redact: !cfg.no_redact,
                 include_generated: cfg.include_lockfiles,
                 exclude_generated: cfg.exclude_lockfiles,
                 dedupe: !cfg.no_dedupe,
@@ -2851,7 +2862,7 @@ fn main() {
         let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
         if cfg.dry_run {
             println!("Dry run: {} file(s) would be copied ({} included, {} omitted).", count, stats.included, stats.omitted.len());
-            println!("  {} bytes, ~{} tokens, {} secret(s) redacted", stats.total_bytes, stats.tokens, stats.redactions);
+            println!("  {} bytes, ~{} tokens", stats.total_bytes, stats.tokens);
             if !stats.omitted.is_empty() {
                 println!("  omitted:");
                 for o in &stats.omitted {
@@ -3103,7 +3114,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::llmfmt::{est_tokens, extract_symbols, is_generated, is_lockfile, scrub_secrets, with_line_numbers};
+    use super::llmfmt::{
+        est_tokens, extract_symbols, is_generated, is_lockfile, render_symbols,
+        with_line_numbers,
+    };
     use super::textutil::{decode_bytes, is_binary_file};
     use super::{format_bytes, parse_size};
 
@@ -3178,30 +3192,50 @@ mod tests {
     }
 
     #[test]
-    fn scrub_redacts_secrets() {
-        let (out, n) = scrub_secrets("api_key = sk-1234567890abcdef\nhello\n");
-        assert_eq!(n, 1);
-        assert!(out.contains("[REDACTED]"));
-        assert!(out.contains("hello"));
-        let (out2, n2) = scrub_secrets("hello world\n");
-        assert_eq!(n2, 0);
-        assert_eq!(out2, "hello world\n");
-    }
-
-    #[test]
     fn symbols_extract_kind_name_and_nesting() {
         let text = "pub fn main() {\n    fn inner() {}\n}\nstruct Foo;\n";
         let syms = extract_symbols(text, "rs");
-        assert_eq!(syms.len(), 3);
+        // `inner` is local to `main`, so it is not an index entry.
+        assert_eq!(syms.len(), 2);
         assert_eq!(syms[0].kind, "fn");
         assert_eq!(syms[0].name, "main");
         assert_eq!(syms[0].line, 1);
         assert_eq!(syms[0].end, 3);
-        assert_eq!(syms[1].name, "inner");
-        assert_eq!(syms[1].depth, 1);
-        assert_eq!(syms[2].kind, "struct");
-        assert_eq!(syms[2].name, "Foo");
-        assert_eq!(syms[2].end, 4);
+        assert_eq!(syms[1].kind, "struct");
+        assert_eq!(syms[1].name, "Foo");
+        assert_eq!(syms[1].end, 4);
+    }
+
+    #[test]
+    fn symbols_skip_locals_and_tag_cfg_variants() {
+        let text = "#[cfg(windows)]\nmod clip {\n    pub fn set() {\n        const LOCAL: u8 = 1;\n        fn helper() {}\n    }\n}\n#[cfg(not(windows))]\nmod clip {\n    pub fn set() {}\n}\n";
+        let syms = extract_symbols(text, "rs");
+        let got: Vec<(&str, &str, usize, &str)> = syms
+            .iter()
+            .map(|s| (s.kind, s.name.as_str(), s.depth, s.attrs.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("mod", "clip", 0, "cfg(windows)"),
+                ("fn", "set", 1, ""),
+                ("mod", "clip", 0, "cfg(not(windows))"),
+                ("fn", "set", 1, ""),
+            ]
+        );
+    }
+
+    #[test]
+    fn symbols_render_as_outline() {
+        let text = "pub struct A;\nimpl A {\n    pub fn go(&self) {}\n}\n";
+        let syms = extract_symbols(text, "rs");
+        let (out, total) = render_symbols(&syms, 1, 200, &[]);
+        assert_eq!(total, 3);
+        assert!(out.contains("by kind: struct 1, impl 1, fn 1"));
+        assert!(out.contains("L1  struct A"));
+        assert!(out
+            .lines()
+            .any(|l| l.starts_with("  L3  ") && l.trim_end().ends_with(" go")));
     }
 
     #[test]
