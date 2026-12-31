@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-winapi = { version = "0.3", features = ["winuser", "shellapi", "winbase", "errhandlingapi", "processenv", "fileapi", "namedpipeapi", "handleapi"] }
 glob = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+winapi = { version = "0.3", features = ["winuser", "shellapi", "winbase", "errhandlingapi", "processenv", "fileapi", "namedpipeapi", "handleapi"] }
 
 [profile.release]
 lto = true

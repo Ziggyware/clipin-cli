@@ -1,7 +1,6 @@
 //! clipin — Rust replica of clipin.ps1 (exact-behavior port + dual CF_HDROP / CF_UNICODETEXT)
 //! Build: cargo build --release
 
-use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::io;
@@ -13,6 +12,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // ---------------------------------------------------------------------------
 // WIN32 STDIN PIPE DETECTION
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 mod stdin_pipe {
     use std::io::{self, Read};
     use std::ptr;
@@ -78,8 +78,35 @@ mod stdin_pipe {
 }
 
 // ---------------------------------------------------------------------------
+// NON-WINDOWS STDIN DETECTION — piped or redirected input is any stdin that is
+// not a terminal. Empty input counts as "no pipe" (like a Windows NUL device).
+// ---------------------------------------------------------------------------
+#[cfg(not(windows))]
+mod stdin_pipe {
+    use std::io::{self, IsTerminal, Read};
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum StdinSource {
+        Interactive,
+        PipedText(String),
+    }
+
+    pub fn read_if_piped() -> StdinSource {
+        if io::stdin().is_terminal() {
+            return StdinSource::Interactive;
+        }
+        let mut buf = Vec::new();
+        match io::stdin().read_to_end(&mut buf) {
+            Ok(_) if !buf.is_empty() => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
+            _ => StdinSource::Interactive,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // WIN32 MULTI-FORMAT CLIPBOARD ENGINE
 // ---------------------------------------------------------------------------
+#[cfg(windows)]
 mod clipboard {
     use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -361,6 +388,124 @@ mod clipboard {
 
 
 // ---------------------------------------------------------------------------
+// NON-WINDOWS CLIPBOARD — uses the system clipboard tools: pbcopy/pbpaste
+// (macOS), wl-copy/wl-paste (Wayland), xclip or xsel (X11). Explorer-style
+// file-drop (CF_HDROP) and raw images are Windows-only.
+// ---------------------------------------------------------------------------
+#[cfg(not(windows))]
+mod clipboard {
+    use std::io::{self, Write};
+    use std::process::{Command, Stdio};
+
+    struct Tool {
+        copy: &'static [&'static str],
+        paste: &'static [&'static str],
+    }
+
+    fn tools() -> Vec<Tool> {
+        if cfg!(target_os = "macos") {
+            return vec![Tool { copy: &["pbcopy"], paste: &["pbpaste"] }];
+        }
+        let mut v = Vec::new();
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            v.push(Tool { copy: &["wl-copy"], paste: &["wl-paste", "--no-newline"] });
+        }
+        v.push(Tool {
+            copy: &["xclip", "-selection", "clipboard"],
+            paste: &["xclip", "-selection", "clipboard", "-o"],
+        });
+        v.push(Tool {
+            copy: &["xsel", "--clipboard", "--input"],
+            paste: &["xsel", "--clipboard", "--output"],
+        });
+        v
+    }
+
+    fn no_tool_error() -> String {
+        if cfg!(target_os = "macos") {
+            "pbcopy is not available".to_string()
+        } else {
+            "no clipboard tool found; install wl-clipboard (Wayland) or xclip/xsel (X11)".to_string()
+        }
+    }
+
+    /// Ok(true) = copied, Ok(false) = tool not installed, Err = tool failed.
+    fn copy_with(args: &[&str], text: &str) -> Result<bool, String> {
+        let mut child = match Command::new(args[0])
+            .args(&args[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {}", args[0], e)),
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            // A tool may exit early; the exit status below reports that.
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let status = child.wait().map_err(|e| format!("{}: {}", args[0], e))?;
+        if status.success() {
+            Ok(true)
+        } else {
+            Err(format!("{} failed ({})", args[0], status))
+        }
+    }
+
+    pub fn set_text(text: &str) -> Result<(), String> {
+        let mut last_err = None;
+        for t in tools() {
+            match copy_with(t.copy, text) {
+                Ok(true) => return Ok(()),
+                Ok(false) => {}
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(no_tool_error))
+    }
+
+    pub fn set_file_drop(_paths: &[String]) -> Result<(), String> {
+        Err("placing files on the clipboard is only supported on Windows; use -o=<file> to write the file list instead".into())
+    }
+
+    pub fn set_text_and_files(text: &str, paths: &[String]) -> Result<(), String> {
+        if !paths.is_empty() {
+            eprintln!("Warning: file-drop is Windows-only; copying text only.");
+        }
+        set_text(text)
+    }
+
+    fn paste_text() -> Option<String> {
+        for t in tools() {
+            if let Ok(out) = Command::new(t.paste[0])
+                .args(&t.paste[1..])
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn get_text() -> Result<String, String> {
+        Ok(paste_text().unwrap_or_default())
+    }
+
+    pub fn get_snapshot() -> (String, Vec<String>) {
+        (paste_text().unwrap_or_default(), Vec::new())
+    }
+
+    pub fn clear() {
+        let _ = set_text("");
+    }
+}
+
+// ---------------------------------------------------------------------------
 // TEXT DECODING — clipboard text is CF_UNICODETEXT (UTF-16LE); decode the
 // source file from its real encoding instead of assuming UTF-8.
 // ---------------------------------------------------------------------------
@@ -461,9 +606,11 @@ mod textutil {
 // ONEDRIVE — Files On-Demand placeholders: hydrate before reading so a
 // cloud-only file does not fail, read as empty, or stall the bundle.
 // ---------------------------------------------------------------------------
+#[cfg_attr(not(windows), allow(dead_code))]
 mod onedrive {
     use std::fs;
     use std::io::Read as _;
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt as _;
 
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
@@ -471,6 +618,12 @@ mod onedrive {
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+    #[cfg(not(windows))]
+    pub fn is_placeholder(_path: &str) -> bool {
+        false
+    }
+
+    #[cfg(windows)]
     pub fn is_placeholder(path: &str) -> bool {
         match fs::metadata(path) {
             Ok(m) => {
@@ -541,7 +694,7 @@ mod onedrive {
         out.push_str(rest);
         if let Some(stripped) = out.strip_prefix('~') {
             if stripped.is_empty() || stripped.starts_with('\\') || stripped.starts_with('/') {
-                if let Ok(home) = std::env::var("USERPROFILE") {
+                if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
                     return format!("{}{}", home, stripped);
                 }
             }
@@ -1073,7 +1226,6 @@ mod pathutil {
 // token estimate/budget, symbol index, explicit omissions.
 // ---------------------------------------------------------------------------
 mod llmfmt {
-    use std::collections::HashSet;
 
     pub fn est_tokens(text: &str) -> usize {
         // Rough GPT-style estimate: ~4 chars/token, words as a floor.
@@ -1885,6 +2037,7 @@ fn parse_size(s: &str) -> Option<u64> {
     Some(n.saturating_mul(mult))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn format_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
@@ -2312,7 +2465,8 @@ fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool)
     let mut want = expected_files.to_vec();
     got.sort();
     want.sort();
-    let files_ok = got == want;
+    // File-drop is Windows-only; elsewhere only the text can be verified.
+    let files_ok = !cfg!(windows) || got == want;
     if text_ok && files_ok {
         status(quiet, "Verified: clipboard matches.");
     } else {
@@ -2924,6 +3078,10 @@ fn main() {
     }
     if cfg.verify {
         eprintln!("Warning: --verify is not supported for raw images; skipping verification.");
+    }
+    if !cfg!(windows) {
+        eprintln!("Error: raw-image clipboard is only supported on Windows; use --b64 or --data for text output.");
+        process::exit(1);
     }
     let ps = format!(
         "Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \

@@ -1,6 +1,6 @@
 # clipin
 
-A fast, single-binary clipboard-input utility for Windows — copy files onto the clipboard as LLM-ready fenced bundles, plain text, Base64, HTML data URIs, raw images, or Explorer file-drops.
+A fast, single-binary clipboard-input utility for Windows, macOS, and Linux — copy files onto the clipboard as LLM-ready fenced bundles, plain text, Base64, HTML data URIs, raw images, or Explorer file-drops.
 
 Rust port of the original `clipin.ps1` PowerShell utility, trading ~300–500 ms interpreter startup for a native executable that starts in single-digit milliseconds. The CLI surface and clipboard formats heavily mirror the PowerShell original, optimized for developer workflows.
 
@@ -16,7 +16,7 @@ The PowerShell version paid a fixed interpreter tax on every invocation and requ
 
 ### Build from source
 
-Requires the Rust toolchain ([rustup.rs](https://rustup.rs/)) with the MSVC target (the default on Windows).
+Requires the Rust toolchain ([rustup.rs](https://rustup.rs/)). On Windows, use the MSVC target (the default). On macOS and Linux, `cargo build --release` works as-is.
 
 ```powershell
 git clone [https://github.com/ziggyware/clipin-cli.git](https://github.com/ziggyware/clipin-cli.git)
@@ -157,7 +157,13 @@ Get-Content changelog.txt | clipin --append
 
 ## Compatibility
 
-Windows only. Clipboard access is implemented directly against the Win32 API (`OpenClipboard`, `SetClipboardData` with `CF_UNICODETEXT` / `CF_HDROP`), so there is no cross-platform build. The raw-image path shells out to PowerShell's `System.Windows.Forms.Clipboard` for device-independent-bitmap synthesis.
+Builds and runs on Windows, macOS, and Linux.
+
+- **Windows:** full feature set. Clipboard access uses the Win32 API (`CF_UNICODETEXT` / `CF_HDROP`), so file-drops, file bundles, and raw images all work. Raw images shell out to PowerShell's `System.Windows.Forms.Clipboard`.
+- **macOS:** text clipboard only, via `pbcopy` / `pbpaste`.
+- **Linux:** text clipboard only, via `wl-copy` / `wl-paste` (Wayland) or `xclip` / `xsel` (X11). Install one of them.
+
+On macOS and Linux, file-drops and raw images are not available. Use `-o=<file>` to write a bundle or file list to disk, or `--b64` / `--data` for text output.
 
 ## License
 
