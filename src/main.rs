@@ -819,8 +819,16 @@ mod pathutil {
             } else {
                 includes.push(p);
                 if is_literal_pattern(p) {
-                    let norm = p.replace('\\', "/").trim_end_matches('/').to_string();
-                    explicit_includes.push(norm);
+                    let norm = p
+                        .replace('\\', "/")
+                        .trim_start_matches("./")
+                        .trim_end_matches('/')
+                        .to_string();
+                    // "." (or "./") names the search root. Treating it as an
+                    // explicit directory would un-ignore everything below it.
+                    if !norm.is_empty() && norm != "." {
+                        explicit_includes.push(norm);
+                    }
                 }
             }
         }
@@ -832,14 +840,6 @@ mod pathutil {
             }
             excludes_str.push(norm);
         }
-
-        // Canonical (lowercased) absolute paths of literal includes, used
-        // for a robust .gitignore bypass that tolerates `./`, absolute vs
-        // relative spellings and Windows case differences.
-        let explicit_canonical: Vec<String> = explicit_includes
-            .iter()
-            .map(|e| abs(Path::new(e)).to_ascii_lowercase())
-            .collect();
 
         let cache = RefCell::new(GitignoreCache::new());
 
@@ -903,26 +903,14 @@ mod pathutil {
             }
 
             if ignored_by_gi {
-                // Files matched via an explicit file/glob pattern bypass
-                // .gitignore (e.g. `clipin Cargo.lock` always works even
-                // when Cargo.lock is gitignored).
+                // A file the user named literally bypasses .gitignore
+                // (e.g. `clipin Cargo.lock` works even when it is ignored).
+                // Wildcard matches and walked files do NOT bypass it.
                 if is_explicit_match {
                     ignored_by_gi = false;
                 }
-                // Files under an explicitly listed directory also bypass.
-                if ignored_by_gi {
-                    let canon = abs(p).to_ascii_lowercase();
-                    for exp in &explicit_canonical {
-                        if canon == *exp
-                            || canon.starts_with(&format!("{}/", exp))
-                            || canon.starts_with(&format!("{}\\", exp))
-                        {
-                            ignored_by_gi = false;
-                            break;
-                        }
-                    }
-                }
-                // Fallback string check for non-canonicalizable paths.
+                // Files under a directory the user named explicitly (not
+                // the search root ".") bypass .gitignore.
                 if ignored_by_gi {
                     for exp in &explicit_includes {
                         if rel_p_str == *exp
@@ -994,7 +982,7 @@ mod pathutil {
                     Err(_) => continue,
                 };
                 for e in it.flatten() {
-                    if is_excluded(&e, true) {
+                    if is_excluded(&e, literal) {
                         continue;
                     }
                     if e.is_dir() {
