@@ -1222,7 +1222,7 @@ mod pathutil {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe, secret scrubbing,
+// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe,
 // token estimate/budget, symbol index, explicit omissions.
 // ---------------------------------------------------------------------------
 mod llmfmt {
@@ -1281,36 +1281,6 @@ mod llmfmt {
             }
         }
         h.iter().map(|x| format!("{:08x}", x)).collect()
-    }
-
-    /// Redact common secret shapes. Returns (text, redaction count).
-    pub fn scrub_secrets(text: &str) -> (String, usize) {
-        let mut count = 0usize;
-        let mut out = String::with_capacity(text.len());
-        for line in text.split_inclusive('\n') {
-            let lower = line.to_ascii_lowercase();
-            let mut redacted: Option<String> = None;
-            for marker in ["sk-", "ghp_", "github_pat_", "akia", "xoxb-", "xoxp-",
-                           "bearer ", "api_key", "api-key", "apikey", "password",
-                           "passwd", "secret", "private_key", "-----begin"] {
-                if let Some(pos) = lower.find(marker) {
-                    // Only scrub when a plausible value follows.
-                    let tail = &line[pos + marker.len()..];
-                    let value: String = tail.chars()
-                        .skip_while(|c| matches!(c, ' ' | '=' | ':' | '"' | '\''))
-                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
-                        .collect();
-                    if value.len() >= 8 {
-                        let keep = pos + marker.len();
-                        redacted = Some(format!("{}[REDACTED]\n", &line[..keep]));
-                        count += 1;
-                        break;
-                    }
-                }
-            }
-            out.push_str(redacted.as_deref().unwrap_or(line));
-        }
-        (out, count)
     }
 
     /// True for dependency lockfiles (case-insensitive basename match).
@@ -1747,7 +1717,6 @@ mod bundle {
         pub line_numbers: bool,
         pub manifest: bool,
         pub max_tokens: Option<usize>,
-        pub redact: bool,
         pub include_generated: bool,
         pub exclude_generated: bool,
         pub dedupe: bool,
@@ -1765,7 +1734,6 @@ mod bundle {
         pub omitted: Vec<String>,
         pub total_bytes: usize,
         pub tokens: usize,
-        pub redactions: usize,
     }
 
     pub fn stream_llm_bundle(
@@ -1785,7 +1753,6 @@ mod bundle {
             std::collections::HashMap::new();
         let mut manifest_rows: Vec<String> = Vec::new();
         let mut total_bytes = 0usize;
-        let mut redactions = 0usize;
         // Body is built separately so the manifest can head the bundle.
         let mut body = String::new();
         let real_out = out;
@@ -1897,12 +1864,6 @@ mod bundle {
                         } else {
                             content
                         };
-                        let (content, n_redacted) = if opts.redact {
-                            crate::llmfmt::scrub_secrets(&content)
-                        } else {
-                            (content, 0)
-                        };
-                        redactions += n_redacted;
                         let lines = content.lines().count();
                         total_bytes += content.len();
                         manifest_rows.push(format!(
@@ -1967,12 +1928,9 @@ mod bundle {
         if opts.manifest {
             final_out.push_str("# clipin bundle\n");
             final_out.push_str(&format!(
-                "files: {} included, {} omitted | {} bytes | ~{} tokens{}\n",
+                "files: {} included, {} omitted | {} bytes | ~{} tokens\n",
                 emitted, omitted.len(), total_bytes,
                 crate::llmfmt::est_tokens(&body),
-                if redactions > 0 {
-                    format!(" | {} secret(s) redacted", redactions)
-                } else { String::new() }
             ));
             for row in &manifest_rows {
                 final_out.push_str(row);
@@ -1996,7 +1954,6 @@ mod bundle {
             omitted,
             total_bytes,
             tokens,
-            redactions,
         }
     }
 }
@@ -2022,7 +1979,6 @@ struct Cfg {
     extensions: Vec<String>,
     line_numbers: bool,
     no_manifest: bool,
-    no_redact: bool,
     max_tokens: Option<usize>,
     paths: Vec<String>,
     cwd: bool,
@@ -2169,8 +2125,6 @@ fn parse() -> Cfg {
             "--lines" => c.line_numbers = true,
             "--no-manifest" => c.no_manifest = true,
             "--manifest" => c.no_manifest = false,
-            "--no-redact" => c.no_redact = true,
-            "--redact" => c.no_redact = false,
             "--include-lockfiles" | "--include-generated" | "--force" => {
                 c.include_lockfiles = true;
             }
@@ -2442,7 +2396,6 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     --fence:<chars>       Fence marker series (default: 3 backticks)
     --lines               Number lines inside each fenced block
     --no-manifest         Omit the bundle manifest header
-    --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
     --no-dedupe           Include identical files instead of deduping them
     SYMBOLS (declarations only; file contents are not included)
@@ -2888,7 +2841,6 @@ fn main() {
                 line_numbers: cfg.line_numbers,
                 manifest: !cfg.no_manifest,
                 max_tokens: cfg.max_tokens,
-                redact: !cfg.no_redact,
                 include_generated: cfg.include_lockfiles,
                 exclude_generated: cfg.exclude_lockfiles,
                 dedupe: !cfg.no_dedupe,
@@ -2910,7 +2862,7 @@ fn main() {
         let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
         if cfg.dry_run {
             println!("Dry run: {} file(s) would be copied ({} included, {} omitted).", count, stats.included, stats.omitted.len());
-            println!("  {} bytes, ~{} tokens, {} secret(s) redacted", stats.total_bytes, stats.tokens, stats.redactions);
+            println!("  {} bytes, ~{} tokens", stats.total_bytes, stats.tokens);
             if !stats.omitted.is_empty() {
                 println!("  omitted:");
                 for o in &stats.omitted {
@@ -3163,7 +3115,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::llmfmt::{
-        est_tokens, extract_symbols, is_generated, is_lockfile, render_symbols, scrub_secrets,
+        est_tokens, extract_symbols, is_generated, is_lockfile, render_symbols,
         with_line_numbers,
     };
     use super::textutil::{decode_bytes, is_binary_file};
@@ -3237,17 +3189,6 @@ mod tests {
         assert!(est_tokens("") == 0);
         assert!(est_tokens("hello world") >= 2);
         assert!(est_tokens("hello world hello world") > est_tokens("hello world"));
-    }
-
-    #[test]
-    fn scrub_redacts_secrets() {
-        let (out, n) = scrub_secrets("api_key = sk-1234567890abcdef\nhello\n");
-        assert_eq!(n, 1);
-        assert!(out.contains("[REDACTED]"));
-        assert!(out.contains("hello"));
-        let (out2, n2) = scrub_secrets("hello world\n");
-        assert_eq!(n2, 0);
-        assert_eq!(out2, "hello world\n");
     }
 
     #[test]
