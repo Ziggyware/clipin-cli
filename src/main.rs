@@ -2572,7 +2572,14 @@ fn main() {
     // -----------------------------------------------------------------------
     // PIPED INPUT (cmd | clipin, powershell | clipin, clipin < file.txt)
     // -----------------------------------------------------------------------
-    if let stdin_pipe::StdinSource::PipedText(raw_piped) = stdin_pipe::read_if_piped() {
+    // Stdin is read only when no file arguments were given, or when --paths asks
+    // for paths from stdin. Otherwise unrelated piped text would replace the files.
+    let stdin_src = if cfg.paths.is_empty() || cfg.piped_paths {
+        stdin_pipe::read_if_piped()
+    } else {
+        stdin_pipe::StdinSource::Interactive
+    };
+    if let stdin_pipe::StdinSource::PipedText(raw_piped) = stdin_src {
         // Normalize CRLF -> LF and strip a single trailing newline emitted by CLI commands
         let normalized = raw_piped.replace("\r\n", "\n");
         let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);

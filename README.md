@@ -125,7 +125,7 @@ clipin src -r --symbols=full -o=symbols.md  # Declarations only, with doc lines 
 
 ### Piped input
 
-Text piped on stdin is placed directly on the clipboard; `--append` prepends whatever was already there. Piped input bypasses file resolution.
+Text piped on stdin is placed directly on the clipboard; `--append` prepends whatever was already there. Stdin is read only when no file arguments are given, so unrelated piped text cannot replace the files you name. Use `--paths` to read file paths from stdin instead.
 
 ```powershell
 git log --oneline -20 | clipin
