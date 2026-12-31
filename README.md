@@ -85,7 +85,10 @@ Get-Command clipin -All | Format-Table CommandType, Name, Source -Auto
 | `--sort=name\|size\|mtime` | | Order files (default: name) |
 | `--reverse` | | Reverse file order |
 | `--no-dedupe` | | Keep identical files instead of listing them as duplicates |
-| `--symbols` | | Output only each file's symbol index (declarations), with no file contents |
+| `--symbols` | | Output only each file's declarations (detail `sigs`), with no file contents |
+| `--symbols=<level>` / `--symbol-detail=<level>` | | Detail: `names` (name and line), `sigs` (signature and line, default), `full` (adds doc summary and line span) |
+| `--symbol-max=<n>` | | Max symbols per file (default 200) |
+| `--symbol-kinds=<k,...>` | | Only these kinds, e.g. `fn,struct`; `def` and `func` count as `fn` |
 | `--full-paths` | `--absolute` | Use absolute paths in bundle headers |
 | `--normalize` | `--normalize-eol` | Convert CRLF to LF inside bundled text |
 
@@ -117,6 +120,7 @@ clipin Cargo.lock              # Lockfile copied even if .gitignore lists it
 clipin . -r --dry-run          # Preview a recursive bundle without touching the clipboard
 clipin . -r -o=bundle.md       # Write the bundle to a file
 clipin src -r --max-bytes=512K --sort=size  # Cap the bundle size, smallest files first
+clipin src -r --symbols=full -o=symbols.md  # Declarations only, with doc lines and spans
 ```
 
 ### Piped input
