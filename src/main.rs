@@ -2490,21 +2490,89 @@ fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool)
     }
 }
 
+/// Folders that the path arguments point into. Set once in `main`.
+static NAME_ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Display name for a file. Inside the current folder: relative to it.
+/// Outside it: relative to the folder the user pointed at, so `..\proj\*`
+/// gives `src/main.rs`. Otherwise the bare file name.
 pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
-    let current_dir_str = current_dir.to_string_lossy();
+    let roots: &[String] = NAME_ROOTS.get().map(|v| v.as_slice()).unwrap_or(&[]);
+    relative_name_with(f, current_dir, roots)
+}
+
+pub fn relative_name_with(f: &str, current_dir: &Path, roots: &[String]) -> String {
     if let Ok(rel) = Path::new(f).strip_prefix(current_dir) {
-        rel.to_string_lossy().replace('\\', "/")
-    } else if f.len() >= current_dir_str.len()
-        && f[..current_dir_str.len()].eq_ignore_ascii_case(&current_dir_str)
-    {
-        let stripped = &f[current_dir_str.len()..];
-        stripped.trim_start_matches(['\\', '/']).replace('\\', "/")
-    } else {
-        Path::new(f)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
+        return rel.to_string_lossy().replace('\\', "/");
     }
+    if let Some(rel) = rel_under(f, &current_dir.to_string_lossy()) {
+        return rel;
+    }
+    roots
+        .iter()
+        .filter_map(|r| rel_under(f, r))
+        .min_by_key(|rel| rel.len())
+        .unwrap_or_else(|| {
+            Path::new(f)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+}
+
+/// `f` relative to directory `root`, when `f` lies inside it. Case-insensitive,
+/// `\` and `/` are equivalent, and only whole path components match
+/// (`C:\dev\clipin-cli-old` is not inside `C:\dev\clipin-cli`).
+fn rel_under(f: &str, root: &str) -> Option<String> {
+    let f = f.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let head = f.get(..root.len())?;
+    if head.eq_ignore_ascii_case(root) && f.as_bytes().get(root.len()) == Some(&b'/') {
+        Some(f[root.len() + 1..].to_string())
+    } else {
+        None
+    }
+}
+
+/// Folders the path arguments point into, used to name files that live outside
+/// the current folder. A wildcard argument maps to the folder before the
+/// wildcard (`..\proj\*` -> `..\proj`); a plain file maps to its folder.
+/// Arguments with no literal folder (such as `*.rs`) map to nothing.
+pub fn name_roots(paths: &[String], current_dir: &Path) -> Vec<String> {
+    let mut roots = Vec::new();
+    for arg in paths {
+        let expanded = crate::onedrive::expand_env(arg);
+        let mut base = PathBuf::new();
+        for comp in Path::new(&expanded).components() {
+            if comp.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                break;
+            }
+            base.push(comp);
+        }
+        if base.as_os_str().is_empty() {
+            continue;
+        }
+        let abs = if base.is_absolute() {
+            base
+        } else {
+            current_dir.join(base)
+        };
+        let dir = if abs.is_dir() {
+            abs
+        } else {
+            match abs.parent() {
+                Some(p) => p.to_path_buf(),
+                None => continue,
+            }
+        };
+        let s = match fs::canonicalize(&dir) {
+            Ok(c) => c.to_string_lossy().to_string(),
+            Err(_) => dir.to_string_lossy().to_string(),
+        };
+        roots.push(s.strip_prefix(r"\\?\").unwrap_or(s.as_str()).to_string());
+    }
+    roots
 }
 
 fn main() {
@@ -2641,6 +2709,7 @@ fn main() {
     // RESOLVE PATHS
     // -----------------------------------------------------------------------
     let current_dir = env::current_dir().unwrap_or_default();
+    let _ = NAME_ROOTS.set(name_roots(&cfg.paths, &current_dir));
     let expand_opts = pathutil::ExpandOpts {
         recursive: cfg.recursive,
         exts: cfg.extensions.clone(),
@@ -3126,7 +3195,7 @@ mod tests {
         with_line_numbers,
     };
     use super::textutil::{decode_bytes, is_binary_file};
-    use super::{format_bytes, parse_size};
+    use super::{format_bytes, parse_size, relative_name_with};
 
     #[test]
     fn decodes_utf16le_bom() {
@@ -3196,6 +3265,26 @@ mod tests {
         assert!(est_tokens("") == 0);
         assert!(est_tokens("hello world") >= 2);
         assert!(est_tokens("hello world hello world") > est_tokens("hello world"));
+    }
+
+    #[test]
+    fn names_outside_cwd_are_relative_to_pointed_folder() {
+        let roots = vec!["C:/dev/clipin-cli".to_string()];
+        let cwd = Path::new("C:\\dev\\test");
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli\\src\\main.rs", cwd, &roots),
+            "src/main.rs"
+        );
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli\\Cargo.lock", cwd, &roots),
+            "Cargo.lock"
+        );
+        assert_eq!(relative_name_with("C:\\dev\\test\\a.txt", cwd, &roots), "a.txt");
+        // A sibling folder that only shares a name prefix is not inside the root.
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli-old\\x.rs", cwd, &roots),
+            "x.rs"
+        );
     }
 
     #[test]
