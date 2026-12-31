@@ -134,6 +134,7 @@ Get-Content changelog.txt | clipin --append
 
 ## Behavior notes
 
+- **Names.** Files inside the current folder are named relative to it. Files outside it are named relative to the folder you pointed at, so `clipin ..\proj\* -r` gives `src/main.rs`, not `main.rs`.
 - **Extension Filtering.** The `-e=` flag supports comma-separated lists and automatically strips leading dots (e.g., `-e=.rs,toml` and `-e=rs,toml` are identical). It applies to both literal files and recursive directory walks.
 - **Multi-file auto-promotion.** If you opt *out* of LLM mode (e.g., using `--raw`) but pass multiple file paths without `--append`, `clipin` will automatically promote the operation to an Explorer file-drop to prevent data loss or mangling.
 - **Append semantics.** `--append` *prepends* existing clipboard content ahead of the new payload — deliberately preserving the original PowerShell script's ordering logic.
@@ -164,6 +165,16 @@ Builds and runs on Windows, macOS, and Linux.
 - **Linux:** text clipboard only, via `wl-copy` / `wl-paste` (Wayland) or `xclip` / `xsel` (X11). Install one of them.
 
 On macOS and Linux, file-drops and raw images are not available. Use `-o=<file>` to write a bundle or file list to disk, or `--b64` / `--data` for text output.
+
+## Tests
+
+```bash
+cargo test                 # unit tests (src/main.rs) and end-to-end tests (tests/cli.rs)
+cargo test --test cli      # only the end-to-end tests
+cargo test names_          # any test whose name contains "names_"
+```
+
+The end-to-end tests run the built `clipin` binary against temporary folders and write to files or stdout (`-o=`, `--print`, `--dry-run`), so they never touch the real clipboard. They cover bundles, dedupe, lockfiles, gitignore, symbols (detail levels, filters, cfg tags), piped input, and file naming.
 
 ## License
 

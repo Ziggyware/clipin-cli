@@ -2490,21 +2490,89 @@ fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool)
     }
 }
 
+/// Folders that the path arguments point into. Set once in `main`.
+static NAME_ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+
+/// Display name for a file. Inside the current folder: relative to it.
+/// Outside it: relative to the folder the user pointed at, so `..\proj\*`
+/// gives `src/main.rs`. Otherwise the bare file name.
 pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
-    let current_dir_str = current_dir.to_string_lossy();
+    let roots: &[String] = NAME_ROOTS.get().map(|v| v.as_slice()).unwrap_or(&[]);
+    relative_name_with(f, current_dir, roots)
+}
+
+pub fn relative_name_with(f: &str, current_dir: &Path, roots: &[String]) -> String {
     if let Ok(rel) = Path::new(f).strip_prefix(current_dir) {
-        rel.to_string_lossy().replace('\\', "/")
-    } else if f.len() >= current_dir_str.len()
-        && f[..current_dir_str.len()].eq_ignore_ascii_case(&current_dir_str)
-    {
-        let stripped = &f[current_dir_str.len()..];
-        stripped.trim_start_matches(['\\', '/']).replace('\\', "/")
-    } else {
-        Path::new(f)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default()
+        return rel.to_string_lossy().replace('\\', "/");
     }
+    if let Some(rel) = rel_under(f, &current_dir.to_string_lossy()) {
+        return rel;
+    }
+    roots
+        .iter()
+        .filter_map(|r| rel_under(f, r))
+        .min_by_key(|rel| rel.len())
+        .unwrap_or_else(|| {
+            Path::new(f)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        })
+}
+
+/// `f` relative to directory `root`, when `f` lies inside it. Case-insensitive,
+/// `\` and `/` are equivalent, and only whole path components match
+/// (`C:\dev\clipin-cli-old` is not inside `C:\dev\clipin-cli`).
+fn rel_under(f: &str, root: &str) -> Option<String> {
+    let f = f.replace('\\', "/");
+    let root = root.replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let head = f.get(..root.len())?;
+    if head.eq_ignore_ascii_case(root) && f.as_bytes().get(root.len()) == Some(&b'/') {
+        Some(f[root.len() + 1..].to_string())
+    } else {
+        None
+    }
+}
+
+/// Folders the path arguments point into, used to name files that live outside
+/// the current folder. A wildcard argument maps to the folder before the
+/// wildcard (`..\proj\*` -> `..\proj`); a plain file maps to its folder.
+/// Arguments with no literal folder (such as `*.rs`) map to nothing.
+pub fn name_roots(paths: &[String], current_dir: &Path) -> Vec<String> {
+    let mut roots = Vec::new();
+    for arg in paths {
+        let expanded = crate::onedrive::expand_env(arg);
+        let mut base = PathBuf::new();
+        for comp in Path::new(&expanded).components() {
+            if comp.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
+                break;
+            }
+            base.push(comp);
+        }
+        if base.as_os_str().is_empty() {
+            continue;
+        }
+        let abs = if base.is_absolute() {
+            base
+        } else {
+            current_dir.join(base)
+        };
+        let dir = if abs.is_dir() {
+            abs
+        } else {
+            match abs.parent() {
+                Some(p) => p.to_path_buf(),
+                None => continue,
+            }
+        };
+        let s = match fs::canonicalize(&dir) {
+            Ok(c) => c.to_string_lossy().to_string(),
+            Err(_) => dir.to_string_lossy().to_string(),
+        };
+        roots.push(s.strip_prefix(r"\\?\").unwrap_or(s.as_str()).to_string());
+    }
+    roots
 }
 
 fn main() {
@@ -2641,6 +2709,7 @@ fn main() {
     // RESOLVE PATHS
     // -----------------------------------------------------------------------
     let current_dir = env::current_dir().unwrap_or_default();
+    let _ = NAME_ROOTS.set(name_roots(&cfg.paths, &current_dir));
     let expand_opts = pathutil::ExpandOpts {
         recursive: cfg.recursive,
         exts: cfg.extensions.clone(),
@@ -3126,7 +3195,7 @@ mod tests {
         with_line_numbers,
     };
     use super::textutil::{decode_bytes, is_binary_file};
-    use super::{format_bytes, parse_size};
+    use super::{format_bytes, parse_size, relative_name_with};
 
     #[test]
     fn decodes_utf16le_bom() {
@@ -3199,6 +3268,26 @@ mod tests {
     }
 
     #[test]
+    fn names_outside_cwd_are_relative_to_pointed_folder() {
+        let roots = vec!["C:/dev/clipin-cli".to_string()];
+        let cwd = Path::new("C:\\dev\\test");
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli\\src\\main.rs", cwd, &roots),
+            "src/main.rs"
+        );
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli\\Cargo.lock", cwd, &roots),
+            "Cargo.lock"
+        );
+        assert_eq!(relative_name_with("C:\\dev\\test\\a.txt", cwd, &roots), "a.txt");
+        // A sibling folder that only shares a name prefix is not inside the root.
+        assert_eq!(
+            relative_name_with("C:\\dev\\clipin-cli-old\\x.rs", cwd, &roots),
+            "x.rs"
+        );
+    }
+
+    #[test]
     fn symbols_extract_kind_name_and_nesting() {
         let text = "pub fn main() {\n    fn inner() {}\n}\nstruct Foo;\n";
         let syms = extract_symbols(text, "rs");
@@ -3250,5 +3339,265 @@ mod tests {
         let numbered = with_line_numbers("a\nb");
         assert!(numbered.contains("1 | a"));
         assert!(numbered.contains("2 | b"));
+    }
+
+    // -----------------------------------------------------------------------
+    // Helpers: hashing, base64, token estimate, file kinds
+    // -----------------------------------------------------------------------
+
+    fn b64(bytes: &[u8]) -> String {
+        let mut s = String::new();
+        super::imgutil::push_base64(&mut s, bytes);
+        s
+    }
+
+    #[test]
+    fn sha256_matches_known_vectors() {
+        use super::llmfmt::sha256_hex;
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"The quick brown fox jumps over the lazy dog"),
+            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
+        );
+    }
+
+    #[test]
+    fn sha256_handles_many_blocks() {
+        use super::llmfmt::sha256_hex;
+        let data = vec![b'a'; 1_000_000];
+        assert_eq!(
+            sha256_hex(&data),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
+
+    #[test]
+    fn base64_matches_standard_vectors() {
+        assert_eq!(b64(b""), "");
+        assert_eq!(b64(b"M"), "TQ==");
+        assert_eq!(b64(b"Ma"), "TWE=");
+        assert_eq!(b64(b"Man"), "TWFu");
+        assert_eq!(b64(b"hello world"), "aGVsbG8gd29ybGQ=");
+        assert_eq!(b64(&[0xFF, 0xFE]), "//4=");
+    }
+
+    #[test]
+    fn token_estimate_uses_the_larger_of_chars_and_words() {
+        use super::llmfmt::est_tokens;
+        assert_eq!(est_tokens(""), 0);
+        assert_eq!(est_tokens("abcd"), 1);
+        // Six words: 6 * 4 / 3 = 8 beats ceil(11 / 4) = 3.
+        assert_eq!(est_tokens("a b c d e f"), 8);
+    }
+
+    #[test]
+    fn lockfiles_match_on_either_path_separator() {
+        use super::llmfmt::{is_generated, is_lockfile};
+        assert!(is_lockfile("Cargo.lock"));
+        assert!(is_lockfile("sub/dir/go.sum"));
+        assert!(is_lockfile("a\\b\\yarn.lock"));
+        assert!(!is_lockfile("lock.rs"));
+        assert!(is_generated("site/app.min.js"));
+        assert!(is_generated("dist/app.css.map"));
+        assert!(!is_generated("src/main.rs"));
+    }
+
+    #[test]
+    fn decodes_utf32_le_and_utf16_be_with_bom() {
+        use super::textutil::decode_bytes;
+        let utf32le = [0xFF, 0xFE, 0x00, 0x00, b'h', 0, 0, 0, b'i', 0, 0, 0];
+        assert_eq!(decode_bytes(&utf32le), "hi");
+        let utf16be = [0xFE, 0xFF, 0x00, b'h', 0x00, b'i'];
+        assert_eq!(decode_bytes(&utf16be), "hi");
+    }
+
+    #[test]
+    fn legacy_bytes_fall_back_to_windows_1252() {
+        use super::textutil::decode_bytes;
+        assert_eq!(decode_bytes(b"caf\xE9"), "caf\u{e9}");
+        assert_eq!(decode_bytes(b"\x80"), "\u{20AC}");
+        assert_eq!(decode_bytes(b"\x93quoted\x94"), "\u{201C}quoted\u{201D}");
+    }
+
+    #[test]
+    fn binary_detection_uses_extension_magic_and_nul_bytes() {
+        use super::textutil::is_binary_file;
+        assert!(is_binary_file("report.pdf", b"anything"));
+        assert!(is_binary_file("archive.ZIP", b"text"));
+        assert!(is_binary_file("blob", b"ab\0cd"));
+        assert!(!is_binary_file("notes.txt", b"plain text"));
+        // UTF-16 text has NUL bytes but starts with a BOM, so it is text.
+        assert!(!is_binary_file("wide.txt", &[0xFF, 0xFE, b'h', 0, b'i', 0]));
+    }
+
+    #[test]
+    fn size_arguments_parse_units() {
+        assert_eq!(parse_size("10"), Some(10));
+        assert_eq!(parse_size("5b"), Some(5));
+        assert_eq!(parse_size("2k"), Some(2048));
+        assert_eq!(parse_size("1kb"), Some(1000));
+        assert_eq!(parse_size("3MiB"), Some(3 * 1024 * 1024));
+        assert_eq!(parse_size("1g"), Some(1024 * 1024 * 1024));
+        assert_eq!(parse_size(""), None);
+        assert_eq!(parse_size("lots"), None);
+    }
+
+    #[test]
+    fn byte_counts_read_well_for_humans() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn environment_variables_expand_and_stray_percent_signs_survive() {
+        use super::onedrive::expand_env;
+        std::env::set_var("CLIPIN_TEST_DIR", "C:\\x");
+        assert_eq!(expand_env("%CLIPIN_TEST_DIR%\\a.txt"), "C:\\x\\a.txt");
+        assert_eq!(expand_env("%CLIPIN_NO_SUCH_VAR%"), "%CLIPIN_NO_SUCH_VAR%");
+        assert_eq!(expand_env("100%"), "100%");
+        assert_eq!(expand_env("a%%b"), "a%%b");
+    }
+
+    #[test]
+    fn image_types_and_mime_types() {
+        use super::imgutil::{is_image, mime};
+        assert!(is_image("photo.PNG"));
+        assert!(is_image("scan.tiff"));
+        assert!(!is_image("doc.pdf"));
+        assert_eq!(mime("x.jpg", None), "image/jpeg");
+        assert_eq!(mime("x.pdf", None), "application/pdf");
+        assert_eq!(mime("x", Some("gif")), "image/gif");
+        assert_eq!(mime("x.unknown", None), "image/png");
+    }
+
+    #[test]
+    fn symbol_option_values_parse() {
+        use super::{kv, normalize_kind, parse_detail};
+        assert_eq!(parse_detail("names"), Some(1));
+        assert_eq!(parse_detail("SIGS"), Some(2));
+        assert_eq!(parse_detail("3"), Some(3));
+        assert_eq!(parse_detail("verbose"), None);
+        assert_eq!(normalize_kind("DEF"), "fn");
+        assert_eq!(normalize_kind("func"), "fn");
+        assert_eq!(normalize_kind("struct"), "struct");
+        assert_eq!(kv("--symbol-max=5", "--symbol-max"), Some("5"));
+        assert_eq!(kv("--symbol-max:7", "--symbol-max"), Some("7"));
+        assert_eq!(kv("--symbol-maxx=1", "--symbol-max"), None);
+    }
+
+    #[test]
+    fn line_numbers_are_right_aligned() {
+        let text = (1..=10).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
+        let numbered = with_line_numbers(&text);
+        assert_eq!(numbered.lines().next().unwrap(), " 1 | l1");
+        assert!(numbered.lines().last().unwrap().starts_with("10 | "));
+    }
+
+    // -----------------------------------------------------------------------
+    // Symbol extraction across languages
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn python_classes_and_methods_nest_by_indentation() {
+        let src = "class Box:\n    def open(self):\n        pass\n\ndef close():\n    return 1\n";
+        let syms = extract_symbols(src, "py");
+        let got: Vec<(&str, &str, usize)> = syms
+            .iter()
+            .map(|s| (s.kind, s.name.as_str(), s.depth))
+            .collect();
+        assert_eq!(got, vec![("class", "Box", 0), ("fn", "open", 1), ("fn", "close", 0)]);
+    }
+
+    #[test]
+    fn javascript_exports_and_classes_are_found() {
+        let src = "export function greet(name) {\n  return name;\n}\nclass Box {}\n";
+        let syms = extract_symbols(src, "js");
+        let got: Vec<(&str, &str)> = syms.iter().map(|s| (s.kind, s.name.as_str())).collect();
+        assert_eq!(got, vec![("fn", "greet"), ("class", "Box")]);
+    }
+
+    #[test]
+    fn go_methods_report_their_name_not_the_receiver() {
+        let src = "func (r *Repo) Save() error {\n\treturn nil\n}\n";
+        let syms = extract_symbols(src, "go");
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].kind, "fn");
+        assert_eq!(syms[0].name, "Save");
+    }
+
+    #[test]
+    fn comments_and_string_literals_are_not_declarations() {
+        let src = "// fn commented() {}\nlet s = \"fn quoted() {}\";\n/// fn doc() {}\n";
+        let syms = extract_symbols(src, "rs");
+        assert!(syms.is_empty(), "{syms:?}");
+    }
+
+    #[test]
+    fn bodyless_trait_methods_do_not_hide_following_items() {
+        let src = "trait T {\n    fn m(&self);\n    fn n(&self) {}\n}\n";
+        let syms = extract_symbols(src, "rs");
+        let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["T", "m", "n"]);
+    }
+
+    #[test]
+    fn rendering_handles_empty_and_truncated_lists() {
+        use super::llmfmt::render_symbols;
+        let (text, total) = render_symbols(&[], 2, 10, &[]);
+        assert_eq!(total, 0);
+        assert!(text.contains("(no symbols found)"), "{text}");
+
+        let syms = extract_symbols("fn a() {}\nfn b() {}\nfn c() {}\n", "rs");
+        let (text, total) = render_symbols(&syms, 2, 2, &[]);
+        assert_eq!(total, 3);
+        assert!(text.contains("... 1 more (raise with --symbol-max=<n>)"), "{text}");
+    }
+
+    #[test]
+    fn names_level_gives_one_row_per_symbol() {
+        use super::llmfmt::render_symbols;
+        let syms = extract_symbols("pub struct Foo;\n", "rs");
+        let (text, _) = render_symbols(&syms, 1, 10, &[]);
+        assert!(
+            text.lines().any(|l| l.contains("struct") && l.trim_end().ends_with("Foo")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn kind_filter_applies_while_rendering() {
+        use super::llmfmt::render_symbols;
+        let syms = extract_symbols("pub struct A;\nfn b() {}\n", "rs");
+        let (text, total) = render_symbols(&syms, 2, 10, &["fn".to_string()]);
+        assert_eq!(total, 1);
+        assert!(text.contains("fn b()"), "{text}");
+        assert!(!text.contains("struct A"), "{text}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Relative names
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn relative_names_handle_trailing_separators_and_no_root() {
+        use std::path::Path;
+        let roots = vec!["C:/dev/x/".to_string()];
+        let cwd = Path::new("C:\\dev\\test");
+        assert_eq!(relative_name_with("C:\\dev\\x\\y.rs", cwd, &roots), "y.rs");
+        assert_eq!(
+            relative_name_with("C:/dev/x/deep/er/z.rs", cwd, &roots),
+            "deep/er/z.rs"
+        );
+        assert_eq!(relative_name_with("D:\\other\\w.rs", cwd, &[]), "w.rs");
     }
 }
