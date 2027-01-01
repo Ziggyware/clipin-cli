@@ -7,81 +7,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-
 // ---------------------------------------------------------------------------
 // WIN32 STDIN PIPE DETECTION
 // ---------------------------------------------------------------------------
-#[cfg(windows)]
-mod stdin_pipe {
-    use std::io::{self, Read};
-    use std::ptr;
-    use winapi::um::fileapi::GetFileType;
-    use winapi::um::handleapi::INVALID_HANDLE_VALUE;
-    use winapi::um::namedpipeapi::PeekNamedPipe;
-    use winapi::um::processenv::GetStdHandle;
-    use winapi::um::winbase::{FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, STD_INPUT_HANDLE};
-
-    #[derive(Debug, PartialEq, Eq)]
-    pub enum StdinSource {
-        Interactive,
-        PipedText(String),
-    }
-
-    pub fn read_if_piped() -> StdinSource {
-        unsafe {
-            let h = GetStdHandle(STD_INPUT_HANDLE);
-            if h.is_null() || h == INVALID_HANDLE_VALUE {
-                return StdinSource::Interactive;
-            }
-            let ftype = GetFileType(h);
-            match ftype {
-                FILE_TYPE_CHAR => StdinSource::Interactive,
-                FILE_TYPE_DISK => {
-                    let mut buf = Vec::new();
-                    if io::stdin().read_to_end(&mut buf).is_ok() {
-                        StdinSource::PipedText(crate::textutil::decode_bytes(&buf))
-                    } else {
-                        StdinSource::Interactive
-                    }
-                }
-                FILE_TYPE_PIPE => {
-                    // Check if the pipe is actually connected or has data/writer;
-                    // if a GUI launcher attached a dead/closed anonymous pipe, PeekNamedPipe fails immediately.
-                    let mut avail: u32 = 0;
-                    let ok = PeekNamedPipe(
-                        h,
-                        ptr::null_mut(),
-                        0,
-                        ptr::null_mut(),
-                        &mut avail,
-                        ptr::null_mut(),
-                    );
-                    if ok == 0 {
-                        // Pipe is broken/closed or not a valid readable pipe handle
-                        let err = winapi::um::errhandlingapi::GetLastError();
-                        // ERROR_BROKEN_PIPE (109) means writer already wrote and closed — still read buffered bytes!
-                        if err != 109 {
-                            return StdinSource::Interactive;
-                        }
-                    }
-                    let mut buf = Vec::new();
-                    match io::stdin().read_to_end(&mut buf) {
-                        Ok(_) => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
-                        Err(_) => StdinSource::Interactive,
-                    }
-                }
-                _ => StdinSource::Interactive,
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// NON-WINDOWS STDIN DETECTION — piped or redirected input is any stdin that is
-// not a terminal. Empty input counts as "no pipe" (like a Windows NUL device).
-// ---------------------------------------------------------------------------
-#[cfg(not(windows))]
 mod stdin_pipe {
     use std::io::{self, IsTerminal, Read};
 
@@ -92,13 +20,18 @@ mod stdin_pipe {
     }
 
     pub fn read_if_piped() -> StdinSource {
+        // A terminal stdin means interactive use. Anything else — pipe,
+        // redirected file, PowerShell pipeline — is piped input: read it
+        // to EOF. (The old PeekNamedPipe probe misclassified PowerShell
+        // pipelines as interactive, so `cargo build 2>&1 | clipin`
+        // printed help and left the clipboard untouched.)
         if io::stdin().is_terminal() {
             return StdinSource::Interactive;
         }
         let mut buf = Vec::new();
         match io::stdin().read_to_end(&mut buf) {
-            Ok(_) if !buf.is_empty() => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
-            _ => StdinSource::Interactive,
+            Ok(_) => StdinSource::PipedText(crate::textutil::decode_bytes(&buf)),
+            Err(_) => StdinSource::Interactive,
         }
     }
 }
@@ -106,7 +39,6 @@ mod stdin_pipe {
 // ---------------------------------------------------------------------------
 // WIN32 MULTI-FORMAT CLIPBOARD ENGINE
 // ---------------------------------------------------------------------------
-#[cfg(windows)]
 mod clipboard {
     use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -388,124 +320,6 @@ mod clipboard {
 
 
 // ---------------------------------------------------------------------------
-// NON-WINDOWS CLIPBOARD — uses the system clipboard tools: pbcopy/pbpaste
-// (macOS), wl-copy/wl-paste (Wayland), xclip or xsel (X11). Explorer-style
-// file-drop (CF_HDROP) and raw images are Windows-only.
-// ---------------------------------------------------------------------------
-#[cfg(not(windows))]
-mod clipboard {
-    use std::io::{self, Write};
-    use std::process::{Command, Stdio};
-
-    struct Tool {
-        copy: &'static [&'static str],
-        paste: &'static [&'static str],
-    }
-
-    fn tools() -> Vec<Tool> {
-        if cfg!(target_os = "macos") {
-            return vec![Tool { copy: &["pbcopy"], paste: &["pbpaste"] }];
-        }
-        let mut v = Vec::new();
-        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            v.push(Tool { copy: &["wl-copy"], paste: &["wl-paste", "--no-newline"] });
-        }
-        v.push(Tool {
-            copy: &["xclip", "-selection", "clipboard"],
-            paste: &["xclip", "-selection", "clipboard", "-o"],
-        });
-        v.push(Tool {
-            copy: &["xsel", "--clipboard", "--input"],
-            paste: &["xsel", "--clipboard", "--output"],
-        });
-        v
-    }
-
-    fn no_tool_error() -> String {
-        if cfg!(target_os = "macos") {
-            "pbcopy is not available".to_string()
-        } else {
-            "no clipboard tool found; install wl-clipboard (Wayland) or xclip/xsel (X11)".to_string()
-        }
-    }
-
-    /// Ok(true) = copied, Ok(false) = tool not installed, Err = tool failed.
-    fn copy_with(args: &[&str], text: &str) -> Result<bool, String> {
-        let mut child = match Command::new(args[0])
-            .args(&args[1..])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("{}: {}", args[0], e)),
-        };
-        if let Some(mut stdin) = child.stdin.take() {
-            // A tool may exit early; the exit status below reports that.
-            let _ = stdin.write_all(text.as_bytes());
-        }
-        let status = child.wait().map_err(|e| format!("{}: {}", args[0], e))?;
-        if status.success() {
-            Ok(true)
-        } else {
-            Err(format!("{} failed ({})", args[0], status))
-        }
-    }
-
-    pub fn set_text(text: &str) -> Result<(), String> {
-        let mut last_err = None;
-        for t in tools() {
-            match copy_with(t.copy, text) {
-                Ok(true) => return Ok(()),
-                Ok(false) => {}
-                Err(e) => last_err = Some(e),
-            }
-        }
-        Err(last_err.unwrap_or_else(no_tool_error))
-    }
-
-    pub fn set_file_drop(_paths: &[String]) -> Result<(), String> {
-        Err("placing files on the clipboard is only supported on Windows; use -o=<file> to write the file list instead".into())
-    }
-
-    pub fn set_text_and_files(text: &str, paths: &[String]) -> Result<(), String> {
-        if !paths.is_empty() {
-            eprintln!("Warning: file-drop is Windows-only; copying text only.");
-        }
-        set_text(text)
-    }
-
-    fn paste_text() -> Option<String> {
-        for t in tools() {
-            if let Ok(out) = Command::new(t.paste[0])
-                .args(&t.paste[1..])
-                .stderr(Stdio::null())
-                .output()
-            {
-                if out.status.success() {
-                    return Some(String::from_utf8_lossy(&out.stdout).into_owned());
-                }
-            }
-        }
-        None
-    }
-
-    pub fn get_text() -> Result<String, String> {
-        Ok(paste_text().unwrap_or_default())
-    }
-
-    pub fn get_snapshot() -> (String, Vec<String>) {
-        (paste_text().unwrap_or_default(), Vec::new())
-    }
-
-    pub fn clear() {
-        let _ = set_text("");
-    }
-}
-
-// ---------------------------------------------------------------------------
 // TEXT DECODING — clipboard text is CF_UNICODETEXT (UTF-16LE); decode the
 // source file from its real encoding instead of assuming UTF-8.
 // ---------------------------------------------------------------------------
@@ -606,11 +420,9 @@ mod textutil {
 // ONEDRIVE — Files On-Demand placeholders: hydrate before reading so a
 // cloud-only file does not fail, read as empty, or stall the bundle.
 // ---------------------------------------------------------------------------
-#[cfg_attr(not(windows), allow(dead_code))]
 mod onedrive {
     use std::fs;
     use std::io::Read as _;
-    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt as _;
 
     const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
@@ -618,12 +430,6 @@ mod onedrive {
     const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
     const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
-    #[cfg(not(windows))]
-    pub fn is_placeholder(_path: &str) -> bool {
-        false
-    }
-
-    #[cfg(windows)]
     pub fn is_placeholder(path: &str) -> bool {
         match fs::metadata(path) {
             Ok(m) => {
@@ -694,7 +500,7 @@ mod onedrive {
         out.push_str(rest);
         if let Some(stripped) = out.strip_prefix('~') {
             if stripped.is_empty() || stripped.starts_with('\\') || stripped.starts_with('/') {
-                if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
+                if let Ok(home) = std::env::var("USERPROFILE") {
                     return format!("{}{}", home, stripped);
                 }
             }
@@ -777,7 +583,7 @@ mod imgutil {
 mod pathutil {
     use glob::glob;
     use std::cell::RefCell;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -868,94 +674,13 @@ mod pathutil {
         }
     }
 
-    /// Options controlling path expansion. All default to the historical
-    /// behaviour (respect .gitignore, include hidden files, unlimited
-    /// depth, no size limits) so existing invocations are unchanged.
-    pub struct ExpandOpts {
-        pub recursive: bool,
-        pub exts: Vec<String>,
-        pub no_gitignore: bool,
-        pub no_hidden: bool,
-        pub max_depth: Option<usize>,
-        pub exclude_patterns: Vec<String>,
-        pub min_size: Option<u64>,
-        pub max_size: Option<u64>,
-        pub include_lockfiles: bool,
-    }
-
-    impl Default for ExpandOpts {
-        fn default() -> Self {
-            Self {
-                recursive: false,
-                exts: Vec::new(),
-                no_gitignore: false,
-                no_hidden: false,
-                max_depth: None,
-                exclude_patterns: Vec::new(),
-                min_size: None,
-                max_size: None,
-                include_lockfiles: false,
-            }
-        }
-    }
-
-    fn is_literal_pattern(pat: &str) -> bool {
-        !pat.contains('*') && !pat.contains('?')
-    }
-
-    /// True if any component *below* `root` starts with a dot. Only the
-    /// relative part is checked so a hidden parent directory of the
-    /// search root (e.g. `~/.config/proj`) does not hide everything.
-    fn is_hidden_path(root: &Path, p: &Path) -> bool {
-        let rel = p.strip_prefix(root).unwrap_or(p);
-        rel.components().any(|c| {
-            let s = c.as_os_str().to_string_lossy();
-            s.starts_with('.') && s != "." && s != ".."
-        })
-    }
-
-    fn depth_relative(root: &Path, p: &Path) -> usize {
-        if let Ok(rel) = p.strip_prefix(root) {
-            return rel.components().count();
-        }
-        // Fallback: count separators in the full path.
-        p.to_string_lossy().split(['/', '\\']).count()
-    }
-
-    fn matches_size(p: &Path, min: Option<u64>, max: Option<u64>) -> bool {
-        if min.is_none() && max.is_none() {
-            return true;
-        }
-        let len = match fs::metadata(p) {
-            Ok(m) => m.len(),
-            Err(_) => return true,
-        };
-        if let Some(lo) = min {
-            if len < lo {
-                return false;
-            }
-        }
-        if let Some(hi) = max {
-            if len > hi {
-                return false;
-            }
-        }
-        true
-    }
-
-    /// Resolve patterns to absolute file paths.
-    /// Returns `(files, explicit)` where `explicit` holds the canonical
-    /// absolute paths of files that were *explicitly* requested (literal
-    /// files or glob matches) as opposed to files merely discovered via a
-    /// directory walk. The bundle uses this to avoid collapsing
-    /// lockfiles/generated files that the user explicitly asked for.
     pub fn expand(
         patterns: &[String],
-        opts: &ExpandOpts,
+        recursive: bool,
+        exts: &[String],
         current_dir: &Path,
-    ) -> (Vec<String>, HashSet<String>) {
+    ) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        let mut explicit: HashSet<String> = HashSet::new();
         let mut includes = Vec::new();
         let mut excludes_str = Vec::new();
         let mut excludes_glob = Vec::new();
@@ -971,40 +696,24 @@ mod pathutil {
                 excludes_str.push(norm);
             } else {
                 includes.push(p);
-                if is_literal_pattern(p) {
-                    let norm = p
-                        .replace('\\', "/")
-                        .trim_start_matches("./")
-                        .trim_end_matches('/')
-                        .to_string();
-                    // "." (or "./") names the search root. Treating it as an
-                    // explicit directory would un-ignore everything below it.
-                    if !norm.is_empty() && norm != "." {
-                        explicit_includes.push(norm);
-                    }
+                if !p.contains('*') && !p.contains('?') {
+                    let norm = p.replace('\\', "/").trim_end_matches('/').to_string();
+                    explicit_includes.push(norm);
                 }
             }
-        }
-        // `--exclude=<pattern>` is an alias for `!<pattern>`.
-        for ex in &opts.exclude_patterns {
-            let norm = ex.replace('\\', "/");
-            if let Ok(pat) = glob::Pattern::new(&norm) {
-                excludes_glob.push(pat);
-            }
-            excludes_str.push(norm);
         }
 
         let cache = RefCell::new(GitignoreCache::new());
 
         let matches_ext = |p: &Path| -> bool {
-            if opts.exts.is_empty() {
+            if exts.is_empty() {
                 return true;
             }
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            opts.exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
+            exts.iter().any(|x| x.eq_ignore_ascii_case(ext))
         };
 
-        let is_excluded = |p: &Path, is_explicit_match: bool| -> bool {
+        let is_excluded = |p: &Path| -> bool {
             let p_str = p.to_string_lossy().replace('\\', "/");
             let rel_p_str = if let Ok(rel) = p.strip_prefix(current_dir) {
                 rel.to_string_lossy().replace('\\', "/")
@@ -1034,10 +743,6 @@ mod pathutil {
                 }
             }
 
-            if opts.no_gitignore {
-                return false;
-            }
-
             let mut ignored_by_gi = false;
             let mut ancestors = Vec::new();
             let mut curr = if p.is_dir() { Some(p) } else { p.parent() };
@@ -1056,33 +761,15 @@ mod pathutil {
             }
 
             if ignored_by_gi {
-                // A file the user named literally bypasses .gitignore
-                // (e.g. `clipin Cargo.lock` works even when it is ignored).
-                // Wildcard matches and walked files do NOT bypass it.
-                if is_explicit_match {
-                    ignored_by_gi = false;
-                }
-                // Files under a directory the user named explicitly (not
-                // the search root ".") bypass .gitignore.
-                if ignored_by_gi {
-                    for exp in &explicit_includes {
-                        if rel_p_str == *exp
-                            || (rel_p_str.starts_with(exp.as_str())
-                                && rel_p_str.as_bytes().get(exp.len()) == Some(&b'/'))
-                            || p_str == *exp
-                        {
-                            ignored_by_gi = false;
-                            break;
-                        }
+                for exp in &explicit_includes {
+                    if rel_p_str == *exp
+                        || (rel_p_str.starts_with(exp.as_str())
+                            && rel_p_str.as_bytes().get(exp.len()) == Some(&b'/'))
+                        || p_str == *exp
+                    {
+                        ignored_by_gi = false;
+                        break;
                     }
-                }
-                // `--include-lockfiles` also bypasses .gitignore for
-                // lockfiles/generated files discovered via recursion.
-                if ignored_by_gi
-                    && opts.include_lockfiles
-                    && crate::llmfmt::is_generated(&p_str)
-                {
-                    ignored_by_gi = false;
                 }
             }
 
@@ -1091,40 +778,24 @@ mod pathutil {
 
         for pat in includes {
             let p = Path::new(pat);
-            let literal = is_literal_pattern(pat);
             if p.is_dir() {
-                let g = if opts.recursive {
+                let g = if recursive {
                     format!("{}/**/*", pat)
                 } else {
                     format!("{}/*", pat)
                 };
                 if let Ok(it) = glob(&g) {
                     for e in it.flatten() {
-                        if is_excluded(&e, false) {
-                            continue;
+                        if !is_excluded(&e) && e.is_file() && matches_ext(&e) {
+                            out.push(abs(&e));
                         }
-                        if !e.is_file() || !matches_ext(&e) {
-                            continue;
-                        }
-                        if opts.no_hidden && is_hidden_path(p, &e) {
-                            continue;
-                        }
-                        if !matches_size(&e, opts.min_size, opts.max_size) {
-                            continue;
-                        }
-                        if let Some(max_d) = opts.max_depth {
-                            if depth_relative(p, &e) > max_d {
-                                continue;
-                            }
-                        }
-                        out.push(abs(&e));
                     }
                 }
                 continue;
             }
 
             let mut search_patterns = vec![pat.clone()];
-            if opts.recursive && !literal {
+            if recursive && (pat.contains('*') || pat.contains('?')) {
                 search_patterns.push(format!("**/{}", pat));
             }
 
@@ -1135,70 +806,32 @@ mod pathutil {
                     Err(_) => continue,
                 };
                 for e in it.flatten() {
-                    if is_excluded(&e, literal) {
+                    if is_excluded(&e) {
                         continue;
                     }
                     if e.is_dir() {
-                        if opts.recursive {
+                        if recursive {
                             let g = format!("{}/**/*", e.display());
                             if let Ok(sub_it) = glob(&g) {
                                 for sub_e in sub_it.flatten() {
-                                    if is_excluded(&sub_e, false) {
-                                        continue;
+                                    if !is_excluded(&sub_e) && sub_e.is_file() && matches_ext(&sub_e)
+                                    {
+                                        out.push(abs(&sub_e));
+                                        matched = true;
                                     }
-                                    if !sub_e.is_file() || !matches_ext(&sub_e) {
-                                        continue;
-                                    }
-                                    if opts.no_hidden && is_hidden_path(&e, &sub_e) {
-                                        continue;
-                                    }
-                                    if !matches_size(&sub_e, opts.min_size, opts.max_size) {
-                                        continue;
-                                    }
-                                    if let Some(max_d) = opts.max_depth {
-                                        if depth_relative(&e, &sub_e) > max_d {
-                                            continue;
-                                        }
-                                    }
-                                    let a = abs(&sub_e);
-                                    out.push(a.clone());
-                                    explicit.insert(a);
-                                    matched = true;
                                 }
                             }
                         }
-                    } else if e.is_file() {
-                        // Literal file paths bypass the extension filter so
-                        // `clipin Cargo.lock -e=rs` still copies Cargo.lock.
-                        if !literal && !matches_ext(&e) {
-                            continue;
-                        }
-                        if opts.no_hidden && !literal && is_hidden_path(current_dir, &e) {
-                            continue;
-                        }
-                        if !matches_size(&e, opts.min_size, opts.max_size) {
-                            continue;
-                        }
-                        let a = abs(&e);
-                        out.push(a.clone());
-                        explicit.insert(a);
+                    } else if e.is_file() && matches_ext(&e) {
+                        out.push(abs(&e));
                         matched = true;
                     }
                 }
             }
 
             if !matched {
-                // Fallback for literal paths the globber did not match
-                // (e.g. no wildcard, unusual characters). Literal files
-                // bypass the extension filter and .gitignore.
-                if p.is_file() && !is_excluded(p, true) {
-                    if !matches_size(p, opts.min_size, opts.max_size) {
-                        eprintln!("No files matched: {} (outside --min-size/--max-size)", pat);
-                    } else {
-                        let a = abs(p);
-                        out.push(a.clone());
-                        explicit.insert(a);
-                    }
+                if p.is_file() && matches_ext(p) && !is_excluded(p) {
+                    out.push(abs(p));
                 } else {
                     eprintln!("No files matched: {}", pat);
                 }
@@ -1206,7 +839,7 @@ mod pathutil {
         }
         out.sort();
         out.dedup();
-        (out, explicit)
+        out
     }
 
     fn abs(p: &Path) -> String {
@@ -1222,10 +855,11 @@ mod pathutil {
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe,
+// LLM BUNDLE FORMAT — manifest, per-file metadata, dedupe, secret scrubbing,
 // token estimate/budget, symbol index, explicit omissions.
 // ---------------------------------------------------------------------------
 mod llmfmt {
+    use std::collections::HashSet;
 
     pub fn est_tokens(text: &str) -> usize {
         // Rough GPT-style estimate: ~4 chars/token, words as a floor.
@@ -1283,383 +917,67 @@ mod llmfmt {
         h.iter().map(|x| format!("{:08x}", x)).collect()
     }
 
-    /// True for dependency lockfiles (case-insensitive basename match).
-    /// These are large, machine-generated files that are collapsed by
-    /// default in multi-file bundles unless explicitly requested or
-    /// `--include-lockfiles` is given.
-    pub fn is_lockfile(path: &str) -> bool {
-        // Split on both separators so Windows paths work on any host OS.
-        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-        let name = base.to_ascii_lowercase();
-        matches!(name.as_str(),
-            "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml"
-            | "bun.lockb" | "deno.lock" | "composer.lock" | "poetry.lock"
-            | "gemfile.lock" | "go.sum" | "flake.lock" | "uv.lock"
-            | "pipfile.lock" | "mix.lock" | "pubspec.lock"
-            | "terraform.lock.hcl" | "helm.lock")
+    /// Redact common secret shapes. Returns (text, redaction count).
+    pub fn scrub_secrets(text: &str) -> (String, usize) {
+        let mut count = 0usize;
+        let mut out = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            let lower = line.to_ascii_lowercase();
+            let mut redacted: Option<String> = None;
+            for marker in ["sk-", "ghp_", "github_pat_", "akia", "xoxb-", "xoxp-",
+                           "bearer ", "api_key", "api-key", "apikey", "password",
+                           "passwd", "secret", "private_key", "-----begin"] {
+                if let Some(pos) = lower.find(marker) {
+                    // Only scrub when a plausible value follows.
+                    let tail = &line[pos + marker.len()..];
+                    let value: String = tail.chars()
+                        .skip_while(|c| matches!(c, ' ' | '=' | ':' | '"' | '\''))
+                        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '='))
+                        .collect();
+                    if value.len() >= 8 {
+                        let keep = pos + marker.len();
+                        redacted = Some(format!("{}[REDACTED]\n", &line[..keep]));
+                        count += 1;
+                        break;
+                    }
+                }
+            }
+            out.push_str(redacted.as_deref().unwrap_or(line));
+        }
+        (out, count)
     }
 
     pub fn is_generated(path: &str) -> bool {
-        if is_lockfile(path) {
-            return true;
-        }
         let name = std::path::Path::new(path)
             .file_name().and_then(|n| n.to_str()).unwrap_or("")
             .to_ascii_lowercase();
-        name.ends_with(".min.js") || name.ends_with(".min.css")
+        matches!(name.as_str(),
+            "cargo.lock" | "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml"
+            | "composer.lock" | "poetry.lock" | "gemfile.lock" | "go.sum")
+            || name.ends_with(".min.js") || name.ends_with(".min.css")
             || name.ends_with(".map")
     }
 
-    // -----------------------------------------------------------------------
-    // SYMBOL INDEX (used only by --symbols). Line-based and best-effort:
-    // covers Rust, Python, JS/TS, Go and struct/enum/class declarations.
-    // Nesting follows brace depth (indentation for Python).
-    // -----------------------------------------------------------------------
-
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct Sym {
-        pub kind: &'static str,
-        pub name: String,
-        pub sig: String,
-        pub line: usize,
-        pub end: usize,
-        pub depth: usize,
-        pub doc: Option<String>,
-        /// Meaningful attributes such as `cfg(windows)` or `test`, comma-joined.
-        pub attrs: String,
-    }
-
-    const KEYWORDS: &[(&str, &str)] = &[
-        ("fn", "fn"),
-        ("def", "fn"),
-        ("func", "fn"),
-        ("function", "fn"),
-        ("struct", "struct"),
-        ("class", "class"),
-        ("enum", "enum"),
-        ("trait", "trait"),
-        ("interface", "interface"),
-        ("mod", "mod"),
-        ("type", "type"),
-        ("const", "const"),
-        ("static", "static"),
-        ("macro_rules!", "macro"),
-    ];
-
-    const MODIFIERS: &[&str] = &[
-        "pub", "pub(crate)", "pub(super)", "pub(self)", "export", "default",
-        "async", "unsafe", "extern", "private", "protected", "public",
-    ];
-
-    fn split_word(s: &str) -> (&str, &str) {
-        match s.find(char::is_whitespace) {
-            Some(i) => (&s[..i], s[i..].trim_start()),
-            None => (s, ""),
-        }
-    }
-
-    fn strip_modifiers(mut s: &str) -> &str {
-        loop {
-            let (word, rest) = split_word(s);
-            if !rest.is_empty() && MODIFIERS.iter().any(|m| *m == word) {
-                s = rest;
-            } else {
-                return s;
-            }
-        }
-    }
-
-    /// Returns (kind, name) when the trimmed line starts a declaration.
-    fn decl_kind_name(trimmed: &str) -> Option<(&'static str, String)> {
-        let first = trimmed.chars().next()?;
-        if matches!(first, '/' | '#' | '*' | '"' | '\'' | '@' | '}' | ')' | ']') {
-            return None;
-        }
-        let mut s = strip_modifiers(trimmed);
-        if s.starts_with("const fn ") {
-            s = &s["const ".len()..];
-        }
-        let (word, rest) = split_word(s);
-        let kind: &'static str = if word == "impl" || word.starts_with("impl<") {
-            "impl"
-        } else {
-            KEYWORDS.iter().find(|e| e.0 == word)?.1
-        };
-        let mut rest = rest.trim_start();
-        if let Some(r) = rest.strip_prefix("mut ") {
-            rest = r;
-        }
-        if rest.starts_with('(') {
-            // Go method receiver: func (r *T) Name(
-            rest = match rest.find(')') {
-                Some(i) => rest[i + 1..].trim_start(),
-                None => rest,
-            };
-        }
-        let name: String = if kind == "impl" {
-            rest.trim_end_matches('{').trim().to_string()
-        } else {
-            rest.chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_')
-                .collect()
-        };
-        if name.is_empty() {
-            None
-        } else {
-            Some((kind, name))
-        }
-    }
-
-    /// Declaration text without the body opener or trailing punctuation.
-    fn signature(trimmed: &str) -> String {
-        let s = trimmed.trim_end();
-        let s = s.trim_end_matches('{').trim_end();
-        let s = s.trim_end_matches(';').trim_end();
-        let s = s.strip_suffix(':').unwrap_or(s); // Python "def f():"
-        const MAX: usize = 120;
-        if s.chars().count() > MAX {
-            let cut: String = s.chars().take(MAX - 3).collect();
-            format!("{}...", cut.trim_end())
-        } else {
-            s.to_string()
-        }
-    }
-
-    /// Net `{` and `}` counts on one line, ignoring strings, char literals
-    /// and `//` comments (best-effort).
-    fn brace_net(line: &str) -> (usize, usize) {
-        let b = line.as_bytes();
-        let (mut opens, mut closes) = (0usize, 0usize);
-        let mut in_str = false;
-        let mut i = 0usize;
-        while i < b.len() {
-            let c = b[i];
-            if in_str {
-                if c == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if c == b'"' {
-                    in_str = false;
-                }
-            } else if c == b'"' {
-                in_str = true;
-            } else if c == b'\'' {
-                if i + 2 < b.len() && b[i + 2] == b'\'' {
-                    i += 3;
-                    continue;
-                }
-                if i + 1 < b.len() && b[i + 1] == b'\\' {
-                    if let Some(off) = b[i + 2..].iter().position(|&x| x == b'\'') {
-                        i += 2 + off + 1;
-                        continue;
-                    }
-                }
-            } else if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
-                break;
-            } else if c == b'{' {
-                opens += 1;
-            } else if c == b'}' {
-                closes += 1;
-            }
-            i += 1;
-        }
-        (opens, closes)
-    }
-
-    /// Last line (1-based) of a brace-delimited declaration starting at `start`.
-    fn brace_end(lines: &[&str], start: usize) -> usize {
-        let mut bal: isize = 0;
-        let mut seen = false;
-        for (j, line) in lines.iter().enumerate().skip(start) {
-            let (o, c) = brace_net(line);
-            if o > 0 {
-                seen = true;
-            }
-            bal += o as isize - c as isize;
-            if seen && bal <= 0 {
-                return j + 1;
-            }
-            if !seen && line.trim_end().ends_with(';') {
-                return j + 1;
-            }
-        }
-        start + 1
-    }
-
-    /// Last line (1-based) of an indentation-delimited (Python) declaration.
-    fn python_end(lines: &[&str], start: usize, indent: usize) -> usize {
-        let mut last = start + 1;
-        for (j, line) in lines.iter().enumerate().skip(start + 1) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let ind = line.len() - line.trim_start().len();
-            if ind <= indent {
-                break;
-            }
-            last = j + 1;
-        }
-        last
-    }
-
-    /// Nearest `///` or `//!` doc summary above a declaration.
-    fn doc_above(lines: &[&str], i: usize) -> Option<String> {
-        let mut found: Option<String> = None;
-        let mut j = i;
-        while j > 0 {
-            j -= 1;
-            let t = lines[j].trim();
-            if t.starts_with("#[") {
-                continue;
-            }
-            match t.strip_prefix("///").or_else(|| t.strip_prefix("//!")) {
-                Some(body) => {
-                    let body = body.trim();
-                    if !body.is_empty() {
-                        found = Some(body.to_string());
-                    }
-                }
-                None => break,
-            }
-        }
-        found
-    }
-
-    /// Keep only attributes that change what a declaration means: `cfg(...)` and `test`.
-    fn attr_tag(trimmed: &str) -> Option<String> {
-        let body = trimmed
-            .strip_prefix("#[")
-            .or_else(|| trimmed.strip_prefix("#!["))?;
-        let body = body.rfind(']').map(|i| &body[..i]).unwrap_or(body).trim();
-        if body == "test" || body.starts_with("cfg(") {
-            Some(body.to_string())
-        } else {
-            None
-        }
-    }
-
-    pub fn extract_symbols(text: &str, ext: &str) -> Vec<Sym> {
-        let lines: Vec<&str> = text.lines().collect();
-        let python = ext.eq_ignore_ascii_case("py");
+    /// Cheap symbol index: declaration lines, capped.
+    pub fn symbols(text: &str, cap: usize) -> Vec<String> {
+        const KEYS: &[&str] = &[
+            "fn ", "pub fn ", "class ", "struct ", "enum ", "interface ",
+            "function ", "def ", "impl ", "trait ", "type ", "const fn ",
+            "public ", "private ", "protected ", "async fn ",
+        ];
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
-        let mut depth = 0usize;
-        // Line spans (1-based, inclusive) of function bodies. Declarations inside
-        // them are locals, not part of the file's index, so they are skipped.
-        let mut bodies: Vec<(usize, usize)> = Vec::new();
-        // Attributes waiting for the declaration they belong to.
-        let mut attrs: Vec<String> = Vec::new();
-        for (i, raw) in lines.iter().enumerate() {
-            let trimmed = raw.trim_start();
-            let indent = raw.len() - trimmed.len();
-            let cur_depth = if python { indent / 4 } else { depth };
-            let line_no = i + 1;
-            if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
-                if let Some(tag) = attr_tag(trimmed) {
-                    attrs.push(tag);
+        for line in text.lines() {
+            let t = line.trim_start();
+            if KEYS.iter().any(|k| t.starts_with(k)) {
+                let sig: String = t.chars().take(100).collect();
+                if seen.insert(sig.clone()) {
+                    out.push(sig);
+                    if out.len() >= cap { break; }
                 }
-            } else if let Some((kind, name)) = decl_kind_name(trimmed) {
-                let inside = bodies.iter().any(|&(s, e)| line_no > s && line_no <= e);
-                if !inside {
-                    let end = if python {
-                        python_end(&lines, i, indent)
-                    } else {
-                        brace_end(&lines, i)
-                    };
-                    // A bodyless one-line declaration (`fn f();`) has no span to hide.
-                    if kind == "fn" && end > line_no {
-                        bodies.push((line_no, end));
-                    }
-                    out.push(Sym {
-                        kind,
-                        name,
-                        sig: signature(trimmed),
-                        line: line_no,
-                        end,
-                        depth: cur_depth.min(8),
-                        doc: doc_above(&lines, i),
-                        attrs: attrs.join(", "),
-                    });
-                }
-                attrs.clear();
-            } else if !trimmed.is_empty() && !trimmed.starts_with("//") {
-                attrs.clear();
-            }
-            if !python {
-                let (o, c) = brace_net(raw);
-                depth = (depth + o).saturating_sub(c);
             }
         }
         out
-    }
-
-    /// Render symbols at a detail level: 1 = names, 2 = signatures, 3 = full
-    /// (adds doc summary and line span). Returns (text, matching count).
-    /// Output is an outline: nesting is shown by indenting the whole row.
-    pub fn render_symbols(syms: &[Sym], level: u8, max: usize, kinds: &[String]) -> (String, usize) {
-        let picked: Vec<&Sym> = syms
-            .iter()
-            .filter(|s| kinds.is_empty() || kinds.iter().any(|k| k.eq_ignore_ascii_case(s.kind)))
-            .collect();
-        let total = picked.len();
-        let shown: &[&Sym] = &picked[..total.min(max)];
-        if shown.is_empty() {
-            return ("  (no symbols found)\n".to_string(), 0);
-        }
-        let lw = shown.iter().map(|s| s.line.to_string().len()).max().unwrap_or(1);
-        let kw = shown.iter().map(|s| s.kind.len()).max().unwrap_or(2);
-        // Columns before the text of a row: "  L" + line number + "  ".
-        let pad = " ".repeat(lw + 5);
-        let mut out = String::new();
-
-        let mut counts: Vec<(&str, usize)> = Vec::new();
-        for s in &picked {
-            match counts.iter().position(|c| c.0 == s.kind) {
-                Some(i) => counts[i].1 += 1,
-                None => counts.push((s.kind, 1)),
-            }
-        }
-        let summary: Vec<String> = counts.iter().map(|(k, n)| format!("{} {}", k, n)).collect();
-        out.push_str(&format!("  by kind: {}\n", summary.join(", ")));
-
-        for s in shown {
-            let ind = "  ".repeat(s.depth);
-            let tag = if s.attrs.is_empty() {
-                String::new()
-            } else {
-                format!("  [{}]", s.attrs)
-            };
-            if level <= 1 {
-                out.push_str(&format!(
-                    "  L{:>w$}  {}{:<kw$} {}{}\n",
-                    s.line, ind, s.kind, s.name, tag, w = lw, kw = kw
-                ));
-            } else {
-                out.push_str(&format!("  L{:>w$}  {}{}{}\n", s.line, ind, s.sig, tag, w = lw));
-                if level >= 3 {
-                    if let Some(d) = &s.doc {
-                        out.push_str(&format!("{}{}  doc: {}\n", pad, ind, d));
-                    }
-                    let n = s.end - s.line + 1;
-                    out.push_str(&format!(
-                        "{}{}  lines {}-{} ({} line{})\n",
-                        pad,
-                        ind,
-                        s.line,
-                        s.end,
-                        n,
-                        if n == 1 { "" } else { "s" }
-                    ));
-                }
-            }
-        }
-        if total > shown.len() {
-            out.push_str(&format!(
-                "  ... {} more (raise with --symbol-max=<n>)\n",
-                total - shown.len()
-            ));
-        }
-        (out, total)
     }
 
     pub fn with_line_numbers(text: &str) -> String {
@@ -1706,95 +1024,52 @@ mod bundle {
         Ok(crate::textutil::decode_bytes(&bytes))
     }
 
-    #[derive(Clone)]
-    pub struct SymbolOpts {
-        pub level: u8,
-        pub max: usize,
-        pub kinds: Vec<String>,
-    }
-
     pub struct BundleOpts {
         pub line_numbers: bool,
         pub manifest: bool,
         pub max_tokens: Option<usize>,
-        pub include_generated: bool,
-        pub exclude_generated: bool,
-        pub dedupe: bool,
-        pub symbols: Option<SymbolOpts>,
-        pub skip_binary: bool,
-        pub normalize_eol: bool,
-        pub full_paths: bool,
-        pub max_total_bytes: Option<usize>,
-    }
-
-    /// Summary of a bundle build, used for status output, `--dry-run`
-    /// previews and `--verify` checks.
-    pub struct BundleStats {
-        pub included: usize,
-        pub omitted: Vec<String>,
-        pub total_bytes: usize,
-        pub tokens: usize,
+        pub redact: bool,
     }
 
     pub fn stream_llm_bundle(
         out: &mut String,
         files: &[String],
-        explicit: &std::collections::HashSet<String>,
         current_dir: &Path,
         base_fence: &str,
         is_default_fence: bool,
         trace: bool,
         max_bytes: Option<usize>,
         opts: &BundleOpts,
-    ) -> BundleStats {
+    ) {
         let mut emitted = 0usize;
         let mut omitted: Vec<String> = Vec::new();
         let mut seen_hashes: std::collections::HashMap<String, String> =
             std::collections::HashMap::new();
         let mut manifest_rows: Vec<String> = Vec::new();
         let mut total_bytes = 0usize;
+        let mut redactions = 0usize;
         // Body is built separately so the manifest can head the bundle.
         let mut body = String::new();
         let real_out = out;
         let out = &mut body;
 
         for f in files {
-            let name = if opts.full_paths {
-                f.clone()
-            } else {
-                crate::get_relative_name(f, current_dir)
-            };
-            // Lockfiles/generated files are collapsed by default in
-            // multi-file bundles, but never when the user explicitly
-            // requested the file or passed --include-lockfiles. This is
-            // the fix for `clipin Cargo.lock` (or `clipin Cargo.toml
-            // Cargo.lock`) silently dropping Cargo.lock from the text.
-            if crate::llmfmt::is_generated(f) && !opts.include_generated {
-                let is_explicit = explicit.contains(f);
-                if opts.exclude_generated || (!is_explicit && files.len() > 1) {
-                    omitted.push(format!("{} (generated/lockfile, collapsed)", name));
+            let name = crate::get_relative_name(f, current_dir);
+            if files.len() > 1 && crate::llmfmt::is_generated(f) {
+                omitted.push(format!("{} (generated/lockfile, collapsed)", name));
+                continue;
+            }
+            if let Ok(raw) = fs::read(f) {
+                let hash = crate::llmfmt::sha256_hex(&raw);
+                if let Some(first) = seen_hashes.get(&hash) {
+                    omitted.push(format!("{} (identical to {})", name, first));
                     continue;
                 }
-            }
-            if opts.dedupe {
-                if let Ok(raw) = fs::read(f) {
-                    let hash = crate::llmfmt::sha256_hex(&raw);
-                    if let Some(first) = seen_hashes.get(&hash) {
-                        omitted.push(format!("{} (identical to {})", name, first));
-                        continue;
-                    }
-                    seen_hashes.insert(hash, name.clone());
-                }
+                seen_hashes.insert(hash, name.clone());
             }
             if let Some(budget) = opts.max_tokens {
                 if crate::llmfmt::est_tokens(out) >= budget {
                     omitted.push(format!("{} (token budget {} reached)", name, budget));
-                    continue;
-                }
-            }
-            if let Some(budget) = opts.max_total_bytes {
-                if out.len() >= budget {
-                    omitted.push(format!("{} (byte budget {} reached)", name, budget));
                     continue;
                 }
             }
@@ -1807,14 +1082,6 @@ mod bundle {
                 })
                 .unwrap_or_default();
             if imgutil::is_image(f) || crate::textutil::is_binary_file(f, &head) {
-                if opts.skip_binary {
-                    omitted.push(format!("{} (binary, skipped via --skip-binary)", name));
-                    continue;
-                }
-                if opts.symbols.is_some() {
-                    omitted.push(format!("{} (binary, no symbols)", name));
-                    continue;
-                }
                 if let Err(e) = crate::onedrive::hydrate(f) {
                     crate::tr(trace, "SKIP", &format!("{}: {}", f, e));
                     continue;
@@ -1825,7 +1092,6 @@ mod bundle {
                             out.push_str("\n\n");
                         }
                         emitted += 1;
-                        total_bytes += raw.len();
                         let fence = if is_default_fence { "```" } else { base_fence };
                         out.push_str(&name);
                         out.push('\n');
@@ -1859,11 +1125,12 @@ mod bundle {
                             0
                         };
 
-                        let content = if opts.normalize_eol {
-                            content.replace("\r\n", "\n")
+                        let (content, n_redacted) = if opts.redact {
+                            crate::llmfmt::scrub_secrets(&content)
                         } else {
-                            content
+                            (content, 0)
                         };
+                        redactions += n_redacted;
                         let lines = content.lines().count();
                         total_bytes += content.len();
                         manifest_rows.push(format!(
@@ -1874,19 +1141,11 @@ mod bundle {
                         ));
                         out.push_str(&name);
                         out.push('\n');
-                        if let Some(sym) = &opts.symbols {
-                            // Symbols mode: declarations only, file body is never emitted.
-                            let found = crate::llmfmt::extract_symbols(&content, ext);
-                            let (body, total) =
-                                crate::llmfmt::render_symbols(&found, sym.level, sym.max, &sym.kinds);
-                            let detail = match sym.level {
-                                1 => "names",
-                                3 => "full",
-                                _ => "sigs",
-                            };
-                            out.push_str(&format!("  {} symbol(s), detail: {}\n", total, detail));
-                            out.push_str(&body);
-                            continue;
+                        let syms = crate::llmfmt::symbols(&content, 30);
+                        if !syms.is_empty() {
+                            out.push_str("symbols: ");
+                            out.push_str(&syms.join(" | "));
+                            out.push('\n');
                         }
                         if is_default_fence {
                             for _ in 0..fence_len {
@@ -1928,9 +1187,12 @@ mod bundle {
         if opts.manifest {
             final_out.push_str("# clipin bundle\n");
             final_out.push_str(&format!(
-                "files: {} included, {} omitted | {} bytes | ~{} tokens\n",
+                "files: {} included, {} omitted | {} bytes | ~{} tokens{}\n",
                 emitted, omitted.len(), total_bytes,
                 crate::llmfmt::est_tokens(&body),
+                if redactions > 0 {
+                    format!(" | {} secret(s) redacted", redactions)
+                } else { String::new() }
             ));
             for row in &manifest_rows {
                 final_out.push_str(row);
@@ -1947,14 +1209,7 @@ mod bundle {
                 final_out.push('\n');
             }
         }
-        let tokens = crate::llmfmt::est_tokens(&final_out);
         real_out.push_str(&final_out);
-        BundleStats {
-            included: emitted,
-            omitted,
-            total_bytes,
-            tokens,
-        }
     }
 }
 
@@ -1979,100 +1234,15 @@ struct Cfg {
     extensions: Vec<String>,
     line_numbers: bool,
     no_manifest: bool,
+    no_redact: bool,
     max_tokens: Option<usize>,
     paths: Vec<String>,
     cwd: bool,
-    // --- UX / output control (all opt-in; defaults preserve old behaviour)
-    include_lockfiles: bool,
-    exclude_lockfiles: bool,
-    dry_run: bool,
-    print_stdout: bool,
-    output_file: Option<String>,
-    quiet: bool,
-    verbose: bool,
-    version: bool,
-    clear: bool,
-    info: bool,
-    verify: bool,
-    no_hdrop: bool,
-    excludes: Vec<String>,
-    no_gitignore: bool,
-    no_hidden: bool,
-    max_depth: Option<usize>,
-    max_files: Option<usize>,
-    max_bytes: Option<usize>,
-    min_size: Option<u64>,
-    max_size: Option<u64>,
-    skip_binary: bool,
-    no_dedupe: bool,
-    symbols: bool,
-    symbol_level: u8,
-    symbol_max: usize,
-    symbol_kinds: Vec<String>,
-    symbol_opts_given: bool,
-    full_paths: bool,
-    normalize_eol: bool,
-    sort_by: Option<String>,
-    reverse: bool,
-    count_only: bool,
-    size_only: bool,
-}
-
-/// Parse a byte size with optional suffix (`1024`, `1K`, `1KB`, `2M`, `1G`).
-/// Returns `None` on invalid input.
-fn parse_size(s: &str) -> Option<u64> {
-    let t = s.trim().to_ascii_lowercase();
-    if t.is_empty() {
-        return None;
-    }
-    let (num_part, mult): (&str, u64) = if let Some(n) = t.strip_suffix("gib") {
-        (n, 1024 * 1024 * 1024)
-    } else if let Some(n) = t.strip_suffix("gb") {
-        (n, 1000 * 1000 * 1000)
-    } else if let Some(n) = t.strip_suffix("g") {
-        (n, 1024 * 1024 * 1024)
-    } else if let Some(n) = t.strip_suffix("mib") {
-        (n, 1024 * 1024)
-    } else if let Some(n) = t.strip_suffix("mb") {
-        (n, 1000 * 1000)
-    } else if let Some(n) = t.strip_suffix("m") {
-        (n, 1024 * 1024)
-    } else if let Some(n) = t.strip_suffix("kib") {
-        (n, 1024)
-    } else if let Some(n) = t.strip_suffix("kb") {
-        (n, 1000)
-    } else if let Some(n) = t.strip_suffix("k") {
-        (n, 1024)
-    } else if let Some(n) = t.strip_suffix("b") {
-        (n, 1)
-    } else {
-        (t.as_str(), 1)
-    };
-    let n: u64 = num_part.trim().parse().ok()?;
-    Some(n.saturating_mul(mult))
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-fn format_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut i = 0usize;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
-        i += 1;
-    }
-    if i == 0 {
-        format!("{} {}", n, UNITS[i])
-    } else {
-        format!("{:.1} {}", v, UNITS[i])
-    }
 }
 
 fn parse() -> Cfg {
     let mut c = Cfg {
         as_llm: true, // Default mode is LLM now
-        symbol_level: 2,
-        symbol_max: 200,
         fence: "`".repeat(3),
         ..Default::default()
     };
@@ -2124,36 +1294,7 @@ fn parse() -> Cfg {
             "--cwd" => c.cwd = true,
             "--lines" => c.line_numbers = true,
             "--no-manifest" => c.no_manifest = true,
-            "--manifest" => c.no_manifest = false,
-            "--include-lockfiles" | "--include-generated" | "--force" => {
-                c.include_lockfiles = true;
-            }
-            "--exclude-lockfiles" | "--exclude-generated" => {
-                c.exclude_lockfiles = true;
-            }
-            "--dry-run" | "--list" | "--preview" => c.dry_run = true,
-            "--print" | "--stdout" => c.print_stdout = true,
-            "--quiet" | "-q" => c.quiet = true,
-            "--verbose" | "-v" => c.verbose = true,
-            "--version" | "-V" => c.version = true,
-            "--clear" => c.clear = true,
-            "--info" => c.info = true,
-            "--verify" => c.verify = true,
-            "--no-hdrop" | "--text-only" => c.no_hdrop = true,
-            "--no-gitignore" => c.no_gitignore = true,
-            "--no-hidden" => c.no_hidden = true,
-            "--hidden" => c.no_hidden = false,
-            "--skip-binary" => c.skip_binary = true,
-            "--no-dedupe" => c.no_dedupe = true,
-            "--dedupe" => c.no_dedupe = false,
-            "--symbols" => c.symbols = true,
-            "--no-symbols" => c.symbols = false,
-            "--full-paths" | "--absolute" => c.full_paths = true,
-            "--relative" => c.full_paths = false,
-            "--normalize" | "--normalize-eol" => c.normalize_eol = true,
-            "--reverse" => c.reverse = true,
-            "--count" => c.count_only = true,
-            "--size" => c.size_only = true,
+            "--no-redact" => c.no_redact = true,
             s if s.starts_with("--max-tokens=") => {
                 c.max_tokens = s[13..].parse().ok();
             }
@@ -2161,15 +1302,7 @@ fn parse() -> Cfg {
                 c.max_tokens = s[13..].parse().ok();
             }
             s if s.starts_with("--fence:") => c.fence = s[8..].to_string(),
-            s if s.starts_with("--fence=") => c.fence = s[8..].to_string(),
             s if s.starts_with("--ext=") => {
-                c.extensions.extend(
-                    s[6..]
-                        .split(',')
-                        .map(|x| x.trim().trim_start_matches('.').to_string()),
-                );
-            }
-            s if s.starts_with("--ext:") => {
                 c.extensions.extend(
                     s[6..]
                         .split(',')
@@ -2183,137 +1316,14 @@ fn parse() -> Cfg {
                         .map(|x| x.trim().trim_start_matches('.').to_string()),
                 );
             }
-            s if s.starts_with("-e:") => {
-                c.extensions.extend(
-                    s[3..]
-                        .split(',')
-                        .map(|x| x.trim().trim_start_matches('.').to_string()),
-                );
-            }
             s if s.starts_with("--fmt:") => {
                 c.fmt_override = Some(s[6..].trim().trim_start_matches('.').to_lowercase());
             }
-            s if s.starts_with("--fmt=") => {
-                c.fmt_override = Some(s[6..].trim().trim_start_matches('.').to_lowercase());
-            }
-            s if s.starts_with("--exclude=") => {
-                c.excludes.push(s[10..].to_string());
-            }
-            s if s.starts_with("--exclude:") => {
-                c.excludes.push(s[10..].to_string());
-            }
-            s if s.starts_with("--output=") => {
-                c.output_file = Some(s[9..].to_string());
-            }
-            s if s.starts_with("--output:") => {
-                c.output_file = Some(s[9..].to_string());
-            }
-            s if s.starts_with("-o=") => {
-                c.output_file = Some(s[3..].to_string());
-            }
-            s if s.starts_with("-o:") => {
-                c.output_file = Some(s[3..].to_string());
-            }
-            s if s.starts_with("--max-depth=") => {
-                c.max_depth = s[12..].parse().ok();
-            }
-            s if s.starts_with("--max-depth:") => {
-                c.max_depth = s[12..].parse().ok();
-            }
-            s if s.starts_with("--max-files=") => {
-                c.max_files = s[12..].parse().ok();
-            }
-            s if s.starts_with("--max-files:") => {
-                c.max_files = s[12..].parse().ok();
-            }
-            s if s.starts_with("--max-bytes=") => {
-                c.max_bytes = parse_size(&s[12..]).map(|v| v as usize);
-            }
-            s if s.starts_with("--max-bytes:") => {
-                c.max_bytes = parse_size(&s[12..]).map(|v| v as usize);
-            }
-            s if s.starts_with("--min-size=") => {
-                c.min_size = parse_size(&s[11..]);
-            }
-            s if s.starts_with("--min-size:") => {
-                c.min_size = parse_size(&s[11..]);
-            }
-            s if s.starts_with("--max-size=") => {
-                c.max_size = parse_size(&s[11..]);
-            }
-            s if s.starts_with("--max-size:") => {
-                c.max_size = parse_size(&s[11..]);
-            }
-            s if s.starts_with("--sort=") => {
-                c.sort_by = Some(s[7..].to_ascii_lowercase());
-            }
-            s if s.starts_with("--sort:") => {
-                c.sort_by = Some(s[7..].to_ascii_lowercase());
-            }
-            s if kv(s, "--symbols").is_some() => {
-                c.symbols = true;
-                let v = kv(s, "--symbols").unwrap_or("");
-                match parse_detail(v) {
-                    Some(l) => c.symbol_level = l,
-                    None => eprintln!("Warning: unknown symbol detail '{}' (use names, sigs or full)", v),
-                }
-            }
-            s if kv(s, "--symbol-detail").is_some() => {
-                c.symbol_opts_given = true;
-                let v = kv(s, "--symbol-detail").unwrap_or("");
-                match parse_detail(v) {
-                    Some(l) => c.symbol_level = l,
-                    None => eprintln!("Warning: unknown symbol detail '{}' (use names, sigs or full)", v),
-                }
-            }
-            s if kv(s, "--symbol-max").is_some() => {
-                c.symbol_opts_given = true;
-                let v = kv(s, "--symbol-max").unwrap_or("");
-                match v.parse::<usize>() {
-                    Ok(n) if n > 0 => c.symbol_max = n,
-                    _ => eprintln!("Warning: --symbol-max needs a positive number (got '{}')", v),
-                }
-            }
-            s if kv(s, "--symbol-kinds").is_some() => {
-                c.symbol_opts_given = true;
-                c.symbol_kinds = kv(s, "--symbol-kinds")
-                    .unwrap_or("")
-                    .split(',')
-                    .map(|k| normalize_kind(k.trim()))
-                    .filter(|k| !k.is_empty())
-                    .collect();
-            }
-            s if s.starts_with("--") => {
-                eprintln!("Warning: unknown flag '{}' (ignored)", s);
-            }
+            s if s.starts_with("--") => {}
             s => c.paths.push(s.to_string()),
         }
     }
     c
-}
-
-/// `key=value` or `key:value` flag form; returns the value part.
-fn kv<'a>(s: &'a str, key: &str) -> Option<&'a str> {
-    let rest = s.strip_prefix(key)?;
-    rest.strip_prefix('=').or_else(|| rest.strip_prefix(':'))
-}
-
-fn parse_detail(v: &str) -> Option<u8> {
-    match v.trim().to_ascii_lowercase().as_str() {
-        "names" | "name" | "1" => Some(1),
-        "sigs" | "sig" | "signatures" | "2" => Some(2),
-        "full" | "3" => Some(3),
-        _ => None,
-    }
-}
-
-fn normalize_kind(k: &str) -> String {
-    let k = k.to_ascii_lowercase();
-    if matches!(k.as_str(), "def" | "func" | "function") {
-        "fn".to_string()
-    } else {
-        k
-    }
 }
 
 pub fn tr(on: bool, tag: &str, msg: &str) {
@@ -2328,100 +1338,31 @@ const HELP: &str = r#"@clipin — Clipboard Input Utility
     clipin <path(s)> [flags]
     <command> | clipin [--append] [--paths]
 
-  MODES
-    --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
-    --tx --text           Alias for --llm
-    --raw                 Use raw text mode (unfenced file contents) + file-drop
-    --f --file / --files  Copy as Explorer file-drop only
-    --names               Copy only file name(s), one per line (text only)
-    --summary             LLM bundle with only the first 128 bytes of each file
+  FLAGS
+    --h --help            Show this message
+    --t --trace           Debug trace output
+    --a --append          Append to clipboard
+    --p --paths           Treat piped stdin lines as file paths to bundle/copy
     --i --image           Force image mode (ignore extension)
     --b --b64             Encode image/PDF as Base64 text
     --d --data            Encode image/PDF as HTML base64 data URI
-
-  OUTPUT
-    --a --append          Append to clipboard (prepend existing content)
-    --p --paths           Treat piped stdin lines as file paths to bundle/copy
-    --print --stdout      Print the bundle to stdout instead of the clipboard
-    --output=<file> -o=.. Write the bundle to a file instead of the clipboard
-    --dry-run --list      Preview what would be copied without touching the clipboard
-    --count               Print only the resolved file count
-    --size                Print only the total byte size of resolved files
-    --quiet -q            Suppress status messages (errors still go to stderr)
-    --verbose -v          Show per-file included/omitted details
-    --verify              Read the clipboard back and verify the copy
-    --no-hdrop --text-only  Text only; do not set CF_HDROP (Explorer file-drop)
-    --clear               Clear the clipboard and exit
-    --info                Show current clipboard info and exit
-    --version -V          Show version and exit
-    --h --help            Show this message
-    --t --trace           Debug trace output
-
-  FILTERING
+    --f --file / --files  Copy as Explorer file-drop only
+    --l --llm             Bundle file(s) with fenced-block markers + file-drop (DEFAULT)
+    --names               Copy only file name(s), one per line (text only)
+    --summary             LLM bundle with only the first 128 bytes of each file
+    --raw                 Use raw text mode (unfenced file contents) + file-drop
     --r --recursive       Recursive directory expansion
     -e=.., --ext=..       Filter by multiple extensions (comma-separated, e.g., -e=rs,toml)
-                          Literal file paths always bypass this filter, so
-                          `clipin Cargo.lock -e=rs` still copies Cargo.lock.
-    --exclude=<pattern>   Exclude a path or glob (repeatable; alias for !<pattern>)
-    ![path]               Exclude path or glob pattern (e.g., !obj\)
-    --no-gitignore        Include files ignored by .gitignore
-    --no-hidden           Exclude dotfiles/dotdirs (default includes them)
-    --max-depth=<n>       Limit recursion depth for directory walks
-    --max-files=<n>       Copy at most <n> files
-    --max-bytes=<size>    Stop adding files once the bundle reaches <size> (e.g., 1M)
-    --min-size=<size>     Only include files at least <size> (e.g., 1K)
-    --max-size=<size>     Only include files at most <size> (e.g., 1M)
-    --skip-binary         Omit binary files instead of Base64-encoding them
-    --sort=<order>        Sort files: name (default) | size | mtime
-    --reverse             Reverse the file order
-
-  LOCKFILES / GENERATED FILES
-    Lockfiles (Cargo.lock, package-lock.json, ...) and minified files are
-    collapsed in multi-file bundles by default, but a lockfile you name
-    explicitly is always included:
-      clipin Cargo.lock                 # always works
-      clipin Cargo.toml Cargo.lock      # both included
-      clipin . -r                       # Cargo.lock collapsed (listed as omitted)
-    --include-lockfiles --include-generated --force
-                          Include lockfiles/generated files even when
-                          discovered via recursion
-    --exclude-lockfiles --exclude-generated
-                          Exclude lockfiles/generated files even when
-                          explicitly requested
-
-  BUNDLE FORMAT
+    --tx --text           Alias for --llm
     --fmt:<ext>           Override declared MIME type for --data output
                             (png | jpg | bmp | gif | tif) — label only, does
                             not re-encode pixel data
     --fence:<chars>       Fence marker series (default: 3 backticks)
     --lines               Number lines inside each fenced block
     --no-manifest         Omit the bundle manifest header
+    --no-redact           Do not scrub secrets from the bundle
     --max-tokens=<n>      Stop adding files once ~n tokens are bundled
-    --no-dedupe           Include identical files instead of deduping them
-    SYMBOLS (declarations only; file contents are not included)
-    --symbols             Symbol index per file (detail: sigs)
-    --symbols=<level>     Detail level: names | sigs | full (or 1 | 2 | 3)
-    --symbol-detail=<l>   Same as --symbols=<level>
-    --symbol-max=<n>      Max symbols shown per file (default 200)
-    --symbol-kinds=<k,..> Only these kinds: fn, struct, enum, trait, impl, mod,
-                          type, const, static, class, interface, macro
-    --no-symbols          Do not output symbols (default)
-    --full-paths --absolute  Use absolute paths in bundle headers
-    --normalize --normalize-eol  Convert CRLF to LF in bundled text
-
-  EXAMPLES
-    clipin src\ -r -e=rs,toml      # Recursively bundle Rust and TOML files
-    clipin Cargo.lock              # Copy Cargo.lock as an LLM fenced block
-    clipin Cargo.toml Cargo.lock   # Both files included (explicit lockfile)
-    clipin . -r --include-lockfiles  # Include lockfiles found by recursion
-    clipin . -r --dry-run          # Preview what would be copied
-    clipin notes.md --print        # Print the bundle to stdout
-    clipin report.pdf spec.docx -f # Two files -> Explorer file-drop
-    clipin a.txt b.txt --names     # Copy only "a.txt\nb.txt" to the clipboard
-    clipin logo.png --b64          # Image as a Base64 string
-    clipin logo.png --data         # Image as an HTML data URI
-    clipin diagram.png             # Raw image onto the clipboard
-    git log --oneline -20 | clipin # Pipe text to the clipboard
+    ![path]               Exclude path or glob pattern (e.g., !obj\)
 "#;
 
 fn set_text_or_die(s: &str) {
@@ -2438,197 +1379,42 @@ fn set_text_and_files_or_die(s: &str, files: &[String]) {
     }
 }
 
-/// Print a status line unless `--quiet` is set.
-fn status(quiet: bool, msg: &str) {
-    if !quiet {
-        println!("{}", msg);
-    }
-}
-
-/// Write `text` to the requested sink: stdout (`--print`), a file
-/// (`--output`), or the clipboard. Returns `true` if the clipboard was
-/// written (so callers can run `--verify`).
-fn emit_text(text: &str, files: &[String], cfg: &Cfg) -> bool {
-    if cfg.print_stdout {
-        println!("{}", text);
-        return false;
-    }
-    if let Some(out_path) = &cfg.output_file {
-        if let Err(e) = fs::write(out_path, text) {
-            eprintln!("Error writing {}: {}", out_path, e);
-            process::exit(1);
-        }
-        status(cfg.quiet, &format!("Bundle written to {}.", out_path));
-        return false;
-    }
-    if cfg.no_hdrop {
-        set_text_or_die(text);
-    } else {
-        set_text_and_files_or_die(text, files);
-    }
-    true
-}
-
-/// Read the clipboard back and check it matches what we just wrote.
-fn verify_clipboard(expected_text: &str, expected_files: &[String], quiet: bool) {
-    let (text, files) = clipboard::get_snapshot();
-    let text_ok = text == expected_text;
-    let mut got = files.clone();
-    let mut want = expected_files.to_vec();
-    got.sort();
-    want.sort();
-    // File-drop is Windows-only; elsewhere only the text can be verified.
-    let files_ok = !cfg!(windows) || got == want;
-    if text_ok && files_ok {
-        status(quiet, "Verified: clipboard matches.");
-    } else {
-        eprintln!(
-            "Warning: clipboard verification failed (text: {}, files: {}).",
-            if text_ok { "ok" } else { "mismatch" },
-            if files_ok { "ok" } else { "mismatch" }
-        );
-    }
-}
-
-/// Folders that the path arguments point into. Set once in `main`.
-static NAME_ROOTS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-
-/// Display name for a file. Inside the current folder: relative to it.
-/// Outside it: relative to the folder the user pointed at, so `..\proj\*`
-/// gives `src/main.rs`. Otherwise the bare file name.
 pub fn get_relative_name(f: &str, current_dir: &Path) -> String {
-    let roots: &[String] = NAME_ROOTS.get().map(|v| v.as_slice()).unwrap_or(&[]);
-    relative_name_with(f, current_dir, roots)
-}
-
-pub fn relative_name_with(f: &str, current_dir: &Path, roots: &[String]) -> String {
+    let current_dir_str = current_dir.to_string_lossy();
     if let Ok(rel) = Path::new(f).strip_prefix(current_dir) {
-        return rel.to_string_lossy().replace('\\', "/");
-    }
-    if let Some(rel) = rel_under(f, &current_dir.to_string_lossy()) {
-        return rel;
-    }
-    roots
-        .iter()
-        .filter_map(|r| rel_under(f, r))
-        .min_by_key(|rel| rel.len())
-        .unwrap_or_else(|| {
-            Path::new(f)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        })
-}
-
-/// `f` relative to directory `root`, when `f` lies inside it. Case-insensitive,
-/// `\` and `/` are equivalent, and only whole path components match
-/// (`C:\dev\clipin-cli-old` is not inside `C:\dev\clipin-cli`).
-fn rel_under(f: &str, root: &str) -> Option<String> {
-    let f = f.replace('\\', "/");
-    let root = root.replace('\\', "/");
-    let root = root.trim_end_matches('/');
-    let head = f.get(..root.len())?;
-    if head.eq_ignore_ascii_case(root) && f.as_bytes().get(root.len()) == Some(&b'/') {
-        Some(f[root.len() + 1..].to_string())
+        rel.to_string_lossy().replace('\\', "/")
+    } else if f.len() >= current_dir_str.len()
+        && f[..current_dir_str.len()].eq_ignore_ascii_case(&current_dir_str)
+    {
+        let stripped = &f[current_dir_str.len()..];
+        stripped.trim_start_matches(['\\', '/']).replace('\\', "/")
     } else {
-        None
+        Path::new(f)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
     }
-}
-
-/// Folders the path arguments point into, used to name files that live outside
-/// the current folder. A wildcard argument maps to the folder before the
-/// wildcard (`..\proj\*` -> `..\proj`); a plain file maps to its folder.
-/// Arguments with no literal folder (such as `*.rs`) map to nothing.
-pub fn name_roots(paths: &[String], current_dir: &Path) -> Vec<String> {
-    let mut roots = Vec::new();
-    for arg in paths {
-        let expanded = crate::onedrive::expand_env(arg);
-        let mut base = PathBuf::new();
-        for comp in Path::new(&expanded).components() {
-            if comp.as_os_str().to_string_lossy().contains(['*', '?', '[']) {
-                break;
-            }
-            base.push(comp);
-        }
-        if base.as_os_str().is_empty() {
-            continue;
-        }
-        let abs = if base.is_absolute() {
-            base
-        } else {
-            current_dir.join(base)
-        };
-        let dir = if abs.is_dir() {
-            abs
-        } else {
-            match abs.parent() {
-                Some(p) => p.to_path_buf(),
-                None => continue,
-            }
-        };
-        let s = match fs::canonicalize(&dir) {
-            Ok(c) => c.to_string_lossy().to_string(),
-            Err(_) => dir.to_string_lossy().to_string(),
-        };
-        roots.push(s.strip_prefix(r"\\?\").unwrap_or(s.as_str()).to_string());
-    }
-    roots
 }
 
 fn main() {
     let mut cfg = parse();
-    if cfg.symbol_opts_given && !cfg.symbols {
-        eprintln!("Warning: --symbol-* options have no effect without --symbols.");
-    }
-
-    if cfg.version {
-        println!("clipin {}", VERSION);
-        process::exit(0);
-    }
-
-    if cfg.clear {
-        clipboard::clear();
-        status(cfg.quiet, "Clipboard cleared.");
-        process::exit(0);
-    }
-
-    if cfg.info {
-        let (text, files) = clipboard::get_snapshot();
-        println!("Clipboard info:");
-        println!("  text: {} chars, {} lines", text.chars().count(), if text.is_empty() { 0 } else { text.split('\n').count() });
-        println!("  files: {} file(s)", files.len());
-        for f in &files {
-            println!("    {}", f);
-        }
-        if !text.is_empty() {
-            let preview: String = text.chars().take(200).collect();
-            println!("  preview: {}", preview.replace('\n', "\\n"));
-        }
-        process::exit(0);
-    }
 
     if cfg.cwd {
         let current_dir: PathBuf = env::current_dir().unwrap();
         let s = current_dir.to_string_lossy().to_string();
 
-        let mut out = String::new();
         if cfg.append {
-            let cur = clipboard::get_text().unwrap_or_default();
+            let mut cur = clipboard::get_text().unwrap_or_default();
             if !cur.is_empty() {
-                out.push_str(&cur);
-                out.push('\n');
+                cur.push('\n');
             }
+            cur.push_str(&s);
+            set_text_or_die(&cur);
+        } else {
+            set_text_or_die(&s);
         }
-        out.push_str(&s);
-        if cfg.dry_run {
-            println!("{}", out);
-            process::exit(0);
-        }
-        let wrote_clip = emit_text(&out, &[], &cfg);
-        if cfg.verify && wrote_clip {
-            verify_clipboard(&out, &[], cfg.quiet);
-        }
-        status(cfg.quiet, "Current directory placed on clipboard.");
+
+        println!("Current directory placed on clipboard.");
         process::exit(0);
     }
 
@@ -2640,14 +1426,7 @@ fn main() {
     // -----------------------------------------------------------------------
     // PIPED INPUT (cmd | clipin, powershell | clipin, clipin < file.txt)
     // -----------------------------------------------------------------------
-    // Stdin is read only when no file arguments were given, or when --paths asks
-    // for paths from stdin. Otherwise unrelated piped text would replace the files.
-    let stdin_src = if cfg.paths.is_empty() || cfg.piped_paths {
-        stdin_pipe::read_if_piped()
-    } else {
-        stdin_pipe::StdinSource::Interactive
-    };
-    if let stdin_pipe::StdinSource::PipedText(raw_piped) = stdin_src {
+    if let stdin_pipe::StdinSource::PipedText(raw_piped) = stdin_pipe::read_if_piped() {
         // Normalize CRLF -> LF and strip a single trailing newline emitted by CLI commands
         let normalized = raw_piped.replace("\r\n", "\n");
         let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
@@ -2681,20 +1460,9 @@ fn main() {
                 }
             }
             parts.push_str(trimmed);
+            set_text_or_die(&parts);
             total_lines += line_count;
-            if cfg.dry_run {
-                println!("({} line(s)) would be placed on clipboard.", total_lines);
-                if !parts.is_empty() {
-                    let preview: String = parts.chars().take(500).collect();
-                    println!("--- preview ---\n{}", preview);
-                }
-                process::exit(0);
-            }
-            let wrote_clip = emit_text(&parts, &[], &cfg);
-            if cfg.verify && wrote_clip {
-                verify_clipboard(&parts, &[], cfg.quiet);
-            }
-            status(cfg.quiet, &format!("({} line(s)) placed on clipboard.", total_lines));
+            println!("({} line(s)) placed on clipboard.", total_lines);
             process::exit(0);
         }
     }
@@ -2709,91 +1477,9 @@ fn main() {
     // RESOLVE PATHS
     // -----------------------------------------------------------------------
     let current_dir = env::current_dir().unwrap_or_default();
-    let _ = NAME_ROOTS.set(name_roots(&cfg.paths, &current_dir));
-    let expand_opts = pathutil::ExpandOpts {
-        recursive: cfg.recursive,
-        exts: cfg.extensions.clone(),
-        no_gitignore: cfg.no_gitignore,
-        no_hidden: cfg.no_hidden,
-        max_depth: cfg.max_depth,
-        exclude_patterns: cfg.excludes.clone(),
-        min_size: cfg.min_size,
-        max_size: cfg.max_size,
-        include_lockfiles: cfg.include_lockfiles,
-    };
-    let (mut files, explicit) = pathutil::expand(&cfg.paths, &expand_opts, &current_dir);
-
-    // Sort / reverse / truncate / exclude-lockfiles (all opt-in).
-    if let Some(order) = cfg.sort_by.clone() {
-        match order.as_str() {
-            "size" => files.sort_by_key(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0)),
-            "mtime" => files.sort_by_key(|f| {
-                fs::metadata(f)
-                    .and_then(|m| m.modified())
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
-            }),
-            _ => {}
-        }
-    }
-    if cfg.reverse {
-        files.reverse();
-    }
-    if let Some(max_n) = cfg.max_files {
-        if files.len() > max_n {
-            if !cfg.quiet {
-                eprintln!("Warning: truncating to {} file(s) (--max-files).", max_n);
-            }
-            files.truncate(max_n);
-        }
-    }
-    if cfg.exclude_lockfiles {
-        if cfg.include_lockfiles && !cfg.quiet {
-            eprintln!("Warning: both --include-lockfiles and --exclude-lockfiles given; --exclude-lockfiles wins.");
-        }
-        files.retain(|f| !llmfmt::is_generated(f));
-    }
-
+    let files = pathutil::expand(&cfg.paths, cfg.recursive, &cfg.extensions, &current_dir);
     let count = files.len();
     tr(cfg.trace, "RESOLVE", &format!("{} file(s)", count));
-
-    if cfg.count_only {
-        println!("{}", count);
-        process::exit(0);
-    }
-    if cfg.size_only {
-        let total: u64 = files
-            .iter()
-            .map(|f| fs::metadata(f).map(|m| m.len()).unwrap_or(0))
-            .sum();
-        println!("{}", total);
-        process::exit(0);
-    }
-
-    if cfg.verbose && !cfg.quiet {
-        println!("{} file(s):", count);
-        for f in &files {
-            let sz = fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-            let tag = if explicit.contains(f) { " (explicit)" } else { "" };
-            println!("  {} ({} bytes){}", get_relative_name(f, &current_dir), sz, tag);
-        }
-    }
-
-    if files.is_empty() {
-        eprintln!("Error: no files matched.");
-        if !cfg.extensions.is_empty() {
-            eprintln!("  Hint: check the -e=/--ext= filter (literal file paths bypass it).");
-        }
-        if !cfg.no_gitignore {
-            eprintln!("  Hint: try --no-gitignore to include gitignored files.");
-        }
-        if !cfg.include_lockfiles {
-            eprintln!("  Hint: try --include-lockfiles to include lockfiles/generated files.");
-        }
-        if cfg.min_size.is_some() || cfg.max_size.is_some() {
-            eprintln!("  Hint: check --min-size/--max-size filters.");
-        }
-        process::exit(1);
-    }
 
     // -----------------------------------------------------------------------
     // FILE NAMES ONLY (--names): basenames, one per line, text only (no CF_HDROP)
@@ -2816,15 +1502,8 @@ fn main() {
             }
         }
         out.push_str(&names.join("\n"));
-        if cfg.dry_run {
-            println!("{}", out);
-            process::exit(0);
-        }
-        let wrote_clip = emit_text(&out, &[], &cfg);
-        if cfg.verify && wrote_clip {
-            verify_clipboard(&out, &[], cfg.quiet);
-        }
-        status(cfg.quiet, &format!("{} file name(s) placed on clipboard.", names.len()));
+        set_text_or_die(&out);
+        println!("{} file name(s) placed on clipboard.", names.len());
         process::exit(0);
     }
 
@@ -2840,51 +1519,24 @@ fn main() {
             existing_files.dedup();
             list = existing_files;
         }
-        if cfg.dry_run {
-            println!("{} file(s) would be placed on clipboard as Explorer file-drop.", list.len());
-            for f in &list {
-                println!("  {}", get_relative_name(f, &current_dir));
-            }
-            process::exit(0);
-        }
-        if cfg.print_stdout {
-            for f in &list {
-                println!("{}", f);
-            }
-            process::exit(0);
-        }
-        if let Some(out_path) = &cfg.output_file {
-            let text = list.join("\n");
-            if let Err(e) = fs::write(out_path, &text) {
-                eprintln!("Error writing {}: {}", out_path, e);
-                process::exit(1);
-            }
-            status(cfg.quiet, &format!("{} file(s) written to {}.", list.len(), out_path));
-            process::exit(0);
-        }
         if let Err(e) = clipboard::set_file_drop(&list) {
             eprintln!("Error: {}", e);
             process::exit(1);
         }
-        if cfg.verify {
-            verify_clipboard("", &list, cfg.quiet);
-        }
-        status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", list.len()));
+        println!(
+            "{} file(s) placed on clipboard as Explorer file-drop.",
+            list.len()
+        );
         process::exit(0);
     }
 
-    // Capture existing clipboard text & files for append. Only clear the
-    // clipboard when we are actually about to write to it (not for
-    // --dry-run/--print/--output).
-    let writing_to_clipboard = !cfg.dry_run && !cfg.print_stdout && cfg.output_file.is_none();
+    // Capture existing clipboard text & files for append
     let (clip_seed, drop_files) = if cfg.append {
         let (existing_text, mut existing_files) = clipboard::get_snapshot();
         existing_files.extend(files.iter().cloned());
         existing_files.sort();
         existing_files.dedup();
-        if writing_to_clipboard {
-            clipboard::clear();
-        }
+        clipboard::clear();
         (existing_text, existing_files)
     } else {
         (String::new(), files.clone())
@@ -2904,10 +1556,9 @@ fn main() {
         if cfg.summary {
             out.push_str("This is only the first 128 bytes of the file contents\n\n");
         }
-        let stats = bundle::stream_llm_bundle(
+        bundle::stream_llm_bundle(
             &mut out,
             &files,
-            &explicit,
             &current_dir,
             &cfg.fence,
             is_default,
@@ -2917,64 +1568,18 @@ fn main() {
                 line_numbers: cfg.line_numbers,
                 manifest: !cfg.no_manifest,
                 max_tokens: cfg.max_tokens,
-                include_generated: cfg.include_lockfiles,
-                exclude_generated: cfg.exclude_lockfiles,
-                dedupe: !cfg.no_dedupe,
-                symbols: if cfg.symbols {
-                    Some(bundle::SymbolOpts {
-                        level: cfg.symbol_level,
-                        max: cfg.symbol_max,
-                        kinds: cfg.symbol_kinds.clone(),
-                    })
-                } else {
-                    None
-                },
-                skip_binary: cfg.skip_binary,
-                normalize_eol: cfg.normalize_eol,
-                full_paths: cfg.full_paths,
-                max_total_bytes: cfg.max_bytes,
+                redact: !cfg.no_redact,
             },
         );
-        let trimmed = out.trim_end_matches(['\r', '\n']).to_string();
-        if cfg.dry_run {
-            println!("Dry run: {} file(s) would be copied ({} included, {} omitted).", count, stats.included, stats.omitted.len());
-            println!("  {} bytes, ~{} tokens", stats.total_bytes, stats.tokens);
-            if !stats.omitted.is_empty() {
-                println!("  omitted:");
-                for o in &stats.omitted {
-                    println!("    - {}", o);
-                }
-            }
-            let preview: String = trimmed.chars().take(1000).collect();
-            println!("--- preview (first 1000 chars) ---\n{}", preview);
-            process::exit(0);
-        }
-        let wrote_clip = emit_text(&trimmed, &drop_files, &cfg);
-        if cfg.verify && wrote_clip {
-            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
-            verify_clipboard(&trimmed, verify_files, cfg.quiet);
-        }
-        // Warn when lockfiles were collapsed so users know how to include them.
-        if !cfg.quiet && !cfg.include_lockfiles {
-            let collapsed = stats.omitted.iter().filter(|o| o.contains("generated/lockfile")).count();
-            if collapsed > 0 {
-                eprintln!("Note: {} lockfile(s)/generated file(s) collapsed. Use --include-lockfiles to include them, or name them explicitly.", collapsed);
-            }
-        }
-        if cfg.verbose && !cfg.quiet {
-            println!("  included: {}, omitted: {}, {} bytes, ~{} tokens", stats.included, stats.omitted.len(), stats.total_bytes, stats.tokens);
-            for o in &stats.omitted {
-                println!("    omitted: {}", o);
-            }
-        }
+        let trimmed = out.trim_end_matches(['\r', '\n']);
+        set_text_and_files_or_die(trimmed, &drop_files);
         if cfg.summary {
-            status(cfg.quiet, &format!("Summary bundle (first 128 bytes, {} file(s)) placed on clipboard.", count));
-        } else if cfg.print_stdout {
-            status(cfg.quiet, &format!("LLM bundle ({} file(s)) printed to stdout.", count));
-        } else if cfg.output_file.is_some() {
-            // emit_text already reported the write.
+            println!(
+                "Summary bundle (first 128 bytes, {} file(s)) placed on clipboard.",
+                count
+            );
         } else {
-            status(cfg.quiet, &format!("LLM bundle ({} file(s)) placed on clipboard.", count));
+            println!("LLM bundle ({} file(s)) placed on clipboard.", count);
         }
         process::exit(0);
     }
@@ -2994,10 +1599,6 @@ fn main() {
             }
             let head = fs::read(f).unwrap_or_default();
             if textutil::is_binary_file(f, &head) {
-                if cfg.skip_binary {
-                    tr(cfg.trace, "RAW", &format!("skip binary {}", f));
-                    continue;
-                }
                 // PDFs/binary: Base64 text + CF_HDROP, never decoded as text.
                 let mut b64 = String::new();
                 imgutil::push_base64(&mut b64, &head);
@@ -3007,11 +1608,6 @@ fn main() {
             match Ok::<String, io::Error>(textutil::decode_bytes(&head)) {
                 Ok(content) => {
                     tr(cfg.trace, "RAW", &format!("{} chars from {}", content.len(), f));
-                    let content = if cfg.normalize_eol {
-                        content.replace("\r\n", "\n")
-                    } else {
-                        content
-                    };
                     if !content.is_empty() {
                         buf.push(content);
                     }
@@ -3020,39 +1616,15 @@ fn main() {
             }
         }
         let joined = buf.join("\n");
-        if cfg.dry_run {
-            println!("Dry run: {} raw text file(s) would be copied ({} chars).", count, joined.len());
-            let preview: String = joined.chars().take(1000).collect();
-            println!("--- preview (first 1000 chars) ---\n{}", preview);
-            process::exit(0);
-        }
         if !joined.is_empty() {
-            let wrote_clip = emit_text(&joined, &drop_files, &cfg);
-            if cfg.verify && wrote_clip {
-                let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
-                verify_clipboard(&joined, verify_files, cfg.quiet);
-            }
-            status(cfg.quiet, &format!("{} raw text file(s) placed on clipboard.", count));
+            set_text_and_files_or_die(&joined, &drop_files);
+            println!("{} raw text file(s) placed on clipboard.", count);
         } else if !drop_files.is_empty() {
-            if cfg.print_stdout {
-                for f in &drop_files {
-                    println!("{}", f);
-                }
-            } else if let Some(out_path) = &cfg.output_file {
-                if let Err(e) = fs::write(out_path, drop_files.join("\n")) {
-                    eprintln!("Error writing {}: {}", out_path, e);
-                    process::exit(1);
-                }
-                status(cfg.quiet, &format!("{} file(s) written to {}.", count, out_path));
-            } else if let Err(e) = clipboard::set_file_drop(&drop_files) {
+            if let Err(e) = clipboard::set_file_drop(&drop_files) {
                 eprintln!("Error: {}", e);
                 process::exit(1);
-            } else {
-                if cfg.verify {
-                    verify_clipboard("", &drop_files, cfg.quiet);
-                }
-                status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", count));
             }
+            println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
         } else {
             eprintln!("Clipboard is empty.");
         }
@@ -3088,16 +1660,8 @@ fn main() {
             out.push('\n');
         }
         imgutil::push_base64(&mut out, &data);
-        if cfg.dry_run {
-            println!("Dry run: {} would be copied as Base64 ({} chars).", get_relative_name(&file, &current_dir), out.len());
-            process::exit(0);
-        }
-        let wrote_clip = emit_text(&out, &drop_files, &cfg);
-        if cfg.verify && wrote_clip {
-            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
-            verify_clipboard(&out, verify_files, cfg.quiet);
-        }
-        status(cfg.quiet, "File placed on clipboard as Base64.");
+        set_text_and_files_or_die(&out, &drop_files);
+        println!("File placed on clipboard as Base64.");
         process::exit(0);
     }
 
@@ -3112,64 +1676,21 @@ fn main() {
         out.push_str(mime_str);
         out.push_str(";base64,");
         imgutil::push_base64(&mut out, &data);
-        if cfg.dry_run {
-            println!("Dry run: {} would be copied as data URI ({} chars).", get_relative_name(&file, &current_dir), out.len());
-            process::exit(0);
-        }
-        let wrote_clip = emit_text(&out, &drop_files, &cfg);
-        if cfg.verify && wrote_clip {
-            let verify_files: &[String] = if cfg.no_hdrop { &[] } else { &drop_files };
-            verify_clipboard(&out, verify_files, cfg.quiet);
-        }
-        status(cfg.quiet, "File placed on clipboard as HTML Base64 data URI.");
+        set_text_and_files_or_die(&out, &drop_files);
+        println!("File placed on clipboard as HTML Base64 data URI.");
         process::exit(0);
     }
 
     if textutil::is_binary_file(&file, &data) && !imgutil::is_image(&file) {
         // PDF/binary with no encoding flag: file-drop only.
-        if cfg.dry_run {
-            println!("Dry run: {} file(s) would be placed on clipboard as Explorer file-drop.", count);
-            process::exit(0);
-        }
-        if cfg.print_stdout {
-            for f in &drop_files {
-                println!("{}", f);
-            }
-            process::exit(0);
-        }
-        if let Some(out_path) = &cfg.output_file {
-            if let Err(e) = fs::write(out_path, drop_files.join("\n")) {
-                eprintln!("Error writing {}: {}", out_path, e);
-                process::exit(1);
-            }
-            status(cfg.quiet, &format!("{} file(s) written to {}.", count, out_path));
-            process::exit(0);
-        }
         if let Err(e) = clipboard::set_file_drop(&drop_files) {
             eprintln!("Error: {}", e);
             process::exit(1);
         }
-        if cfg.verify {
-            verify_clipboard("", &drop_files, cfg.quiet);
-        }
-        status(cfg.quiet, &format!("{} file(s) placed on clipboard as Explorer file-drop.", count));
+        println!("{} file(s) placed on clipboard as Explorer file-drop.", count);
         process::exit(0);
     }
 
-    if cfg.dry_run {
-        println!("Dry run: {} would be copied as raw image.", get_relative_name(&file, &current_dir));
-        process::exit(0);
-    }
-    if cfg.print_stdout || cfg.output_file.is_some() {
-        eprintln!("Warning: --print/--output cannot render a raw image; copying to clipboard instead. Use --b64 or --data for text output.");
-    }
-    if cfg.verify {
-        eprintln!("Warning: --verify is not supported for raw images; skipping verification.");
-    }
-    if !cfg!(windows) {
-        eprintln!("Error: raw-image clipboard is only supported on Windows; use --b64 or --data for text output.");
-        process::exit(1);
-    }
     let ps = format!(
         "Add-Type -AssemblyName System.Drawing,System.Windows.Forms; \
          $b=[System.Drawing.Image]::FromFile('{}'); \
@@ -3180,7 +1701,7 @@ fn main() {
         .args(["-STA", "-NoProfile", "-NonInteractive", "-Command", &ps])
         .status()
     {
-        Ok(s) if s.success() => status(cfg.quiet, "Image placed on clipboard."),
+        Ok(s) if s.success() => println!("Image placed on clipboard."),
         _ => {
             eprintln!("Error: raw-image clipboard requires PowerShell fallback (unavailable).");
             process::exit(1);
@@ -3190,12 +1711,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::llmfmt::{
-        est_tokens, extract_symbols, is_generated, is_lockfile, render_symbols,
-        with_line_numbers,
-    };
     use super::textutil::{decode_bytes, is_binary_file};
-    use super::{format_bytes, parse_size, relative_name_with};
 
     #[test]
     fn decodes_utf16le_bom() {
@@ -3217,387 +1733,5 @@ mod tests {
         assert!(is_binary_file("a.pdf", b"%PDF-1.7"));
         assert!(is_binary_file("a.bin", b"%PDF-1.7"));
         assert!(!is_binary_file("a.txt", "héllo".as_bytes()));
-    }
-
-    #[test]
-    fn cargo_lock_is_generated_case_insensitive() {
-        assert!(is_lockfile("Cargo.lock"));
-        assert!(is_lockfile("cargo.lock"));
-        assert!(is_lockfile(r"C:\proj\Cargo.lock"));
-        assert!(is_generated("Cargo.lock"));
-        assert!(is_generated("CARGO.LOCK"));
-        assert!(is_generated("package-lock.json"));
-        assert!(is_generated("yarn.lock"));
-        assert!(is_generated("pnpm-lock.yaml"));
-        assert!(is_generated("flake.lock"));
-        assert!(is_generated("uv.lock"));
-        assert!(is_generated("go.sum"));
-        assert!(is_generated("app.min.js"));
-        assert!(is_generated("app.min.css"));
-        assert!(is_generated("app.js.map"));
-        assert!(!is_generated("Cargo.toml"));
-        assert!(!is_generated("src/main.rs"));
-        assert!(!is_lockfile("Cargo.toml"));
-    }
-
-    #[test]
-    fn parse_size_suffixes() {
-        assert_eq!(parse_size("1024"), Some(1024));
-        assert_eq!(parse_size("1K"), Some(1024));
-        assert_eq!(parse_size("1KB"), Some(1000));
-        assert_eq!(parse_size("2M"), Some(2 * 1024 * 1024));
-        assert_eq!(parse_size("1G"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_size("500B"), Some(500));
-        assert_eq!(parse_size("bogus"), None);
-        assert_eq!(parse_size(""), None);
-    }
-
-    #[test]
-    fn format_bytes_human() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
-    }
-
-    #[test]
-    fn token_estimate_grows_with_text() {
-        assert!(est_tokens("") == 0);
-        assert!(est_tokens("hello world") >= 2);
-        assert!(est_tokens("hello world hello world") > est_tokens("hello world"));
-    }
-
-    #[test]
-    fn names_outside_cwd_are_relative_to_pointed_folder() {
-        let roots = vec!["C:/dev/clipin-cli".to_string()];
-        let cwd = Path::new("C:\\dev\\test");
-        assert_eq!(
-            relative_name_with("C:\\dev\\clipin-cli\\src\\main.rs", cwd, &roots),
-            "src/main.rs"
-        );
-        assert_eq!(
-            relative_name_with("C:\\dev\\clipin-cli\\Cargo.lock", cwd, &roots),
-            "Cargo.lock"
-        );
-        assert_eq!(relative_name_with("C:\\dev\\test\\a.txt", cwd, &roots), "a.txt");
-        // A sibling folder that only shares a name prefix is not inside the root.
-        assert_eq!(
-            relative_name_with("C:\\dev\\clipin-cli-old\\x.rs", cwd, &roots),
-            "x.rs"
-        );
-    }
-
-    #[test]
-    fn symbols_extract_kind_name_and_nesting() {
-        let text = "pub fn main() {\n    fn inner() {}\n}\nstruct Foo;\n";
-        let syms = extract_symbols(text, "rs");
-        // `inner` is local to `main`, so it is not an index entry.
-        assert_eq!(syms.len(), 2);
-        assert_eq!(syms[0].kind, "fn");
-        assert_eq!(syms[0].name, "main");
-        assert_eq!(syms[0].line, 1);
-        assert_eq!(syms[0].end, 3);
-        assert_eq!(syms[1].kind, "struct");
-        assert_eq!(syms[1].name, "Foo");
-        assert_eq!(syms[1].end, 4);
-    }
-
-    #[test]
-    fn symbols_skip_locals_and_tag_cfg_variants() {
-        let text = "#[cfg(windows)]\nmod clip {\n    pub fn set() {\n        const LOCAL: u8 = 1;\n        fn helper() {}\n    }\n}\n#[cfg(not(windows))]\nmod clip {\n    pub fn set() {}\n}\n";
-        let syms = extract_symbols(text, "rs");
-        let got: Vec<(&str, &str, usize, &str)> = syms
-            .iter()
-            .map(|s| (s.kind, s.name.as_str(), s.depth, s.attrs.as_str()))
-            .collect();
-        assert_eq!(
-            got,
-            vec![
-                ("mod", "clip", 0, "cfg(windows)"),
-                ("fn", "set", 1, ""),
-                ("mod", "clip", 0, "cfg(not(windows))"),
-                ("fn", "set", 1, ""),
-            ]
-        );
-    }
-
-    #[test]
-    fn symbols_render_as_outline() {
-        let text = "pub struct A;\nimpl A {\n    pub fn go(&self) {}\n}\n";
-        let syms = extract_symbols(text, "rs");
-        let (out, total) = render_symbols(&syms, 1, 200, &[]);
-        assert_eq!(total, 3);
-        assert!(out.contains("by kind: struct 1, impl 1, fn 1"));
-        assert!(out.contains("L1  struct A"));
-        assert!(out
-            .lines()
-            .any(|l| l.starts_with("  L3  ") && l.trim_end().ends_with(" go")));
-    }
-
-    #[test]
-    fn line_numbers_are_prefixed() {
-        let numbered = with_line_numbers("a\nb");
-        assert!(numbered.contains("1 | a"));
-        assert!(numbered.contains("2 | b"));
-    }
-
-    // -----------------------------------------------------------------------
-    // Helpers: hashing, base64, token estimate, file kinds
-    // -----------------------------------------------------------------------
-
-    fn b64(bytes: &[u8]) -> String {
-        let mut s = String::new();
-        super::imgutil::push_base64(&mut s, bytes);
-        s
-    }
-
-    #[test]
-    fn sha256_matches_known_vectors() {
-        use super::llmfmt::sha256_hex;
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_hex(b"The quick brown fox jumps over the lazy dog"),
-            "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
-        );
-    }
-
-    #[test]
-    fn sha256_handles_many_blocks() {
-        use super::llmfmt::sha256_hex;
-        let data = vec![b'a'; 1_000_000];
-        assert_eq!(
-            sha256_hex(&data),
-            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
-        );
-    }
-
-    #[test]
-    fn base64_matches_standard_vectors() {
-        assert_eq!(b64(b""), "");
-        assert_eq!(b64(b"M"), "TQ==");
-        assert_eq!(b64(b"Ma"), "TWE=");
-        assert_eq!(b64(b"Man"), "TWFu");
-        assert_eq!(b64(b"hello world"), "aGVsbG8gd29ybGQ=");
-        assert_eq!(b64(&[0xFF, 0xFE]), "//4=");
-    }
-
-    #[test]
-    fn token_estimate_uses_the_larger_of_chars_and_words() {
-        use super::llmfmt::est_tokens;
-        assert_eq!(est_tokens(""), 0);
-        assert_eq!(est_tokens("abcd"), 1);
-        // Six words: 6 * 4 / 3 = 8 beats ceil(11 / 4) = 3.
-        assert_eq!(est_tokens("a b c d e f"), 8);
-    }
-
-    #[test]
-    fn lockfiles_match_on_either_path_separator() {
-        use super::llmfmt::{is_generated, is_lockfile};
-        assert!(is_lockfile("Cargo.lock"));
-        assert!(is_lockfile("sub/dir/go.sum"));
-        assert!(is_lockfile("a\\b\\yarn.lock"));
-        assert!(!is_lockfile("lock.rs"));
-        assert!(is_generated("site/app.min.js"));
-        assert!(is_generated("dist/app.css.map"));
-        assert!(!is_generated("src/main.rs"));
-    }
-
-    #[test]
-    fn decodes_utf32_le_and_utf16_be_with_bom() {
-        use super::textutil::decode_bytes;
-        let utf32le = [0xFF, 0xFE, 0x00, 0x00, b'h', 0, 0, 0, b'i', 0, 0, 0];
-        assert_eq!(decode_bytes(&utf32le), "hi");
-        let utf16be = [0xFE, 0xFF, 0x00, b'h', 0x00, b'i'];
-        assert_eq!(decode_bytes(&utf16be), "hi");
-    }
-
-    #[test]
-    fn legacy_bytes_fall_back_to_windows_1252() {
-        use super::textutil::decode_bytes;
-        assert_eq!(decode_bytes(b"caf\xE9"), "caf\u{e9}");
-        assert_eq!(decode_bytes(b"\x80"), "\u{20AC}");
-        assert_eq!(decode_bytes(b"\x93quoted\x94"), "\u{201C}quoted\u{201D}");
-    }
-
-    #[test]
-    fn binary_detection_uses_extension_magic_and_nul_bytes() {
-        use super::textutil::is_binary_file;
-        assert!(is_binary_file("report.pdf", b"anything"));
-        assert!(is_binary_file("archive.ZIP", b"text"));
-        assert!(is_binary_file("blob", b"ab\0cd"));
-        assert!(!is_binary_file("notes.txt", b"plain text"));
-        // UTF-16 text has NUL bytes but starts with a BOM, so it is text.
-        assert!(!is_binary_file("wide.txt", &[0xFF, 0xFE, b'h', 0, b'i', 0]));
-    }
-
-    #[test]
-    fn size_arguments_parse_units() {
-        assert_eq!(parse_size("10"), Some(10));
-        assert_eq!(parse_size("5b"), Some(5));
-        assert_eq!(parse_size("2k"), Some(2048));
-        assert_eq!(parse_size("1kb"), Some(1000));
-        assert_eq!(parse_size("3MiB"), Some(3 * 1024 * 1024));
-        assert_eq!(parse_size("1g"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_size(""), None);
-        assert_eq!(parse_size("lots"), None);
-    }
-
-    #[test]
-    fn byte_counts_read_well_for_humans() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(1023), "1023 B");
-        assert_eq!(format_bytes(1024), "1.0 KB");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(1024 * 1024), "1.0 MB");
-    }
-
-    #[test]
-    fn environment_variables_expand_and_stray_percent_signs_survive() {
-        use super::onedrive::expand_env;
-        std::env::set_var("CLIPIN_TEST_DIR", "C:\\x");
-        assert_eq!(expand_env("%CLIPIN_TEST_DIR%\\a.txt"), "C:\\x\\a.txt");
-        assert_eq!(expand_env("%CLIPIN_NO_SUCH_VAR%"), "%CLIPIN_NO_SUCH_VAR%");
-        assert_eq!(expand_env("100%"), "100%");
-        assert_eq!(expand_env("a%%b"), "a%%b");
-    }
-
-    #[test]
-    fn image_types_and_mime_types() {
-        use super::imgutil::{is_image, mime};
-        assert!(is_image("photo.PNG"));
-        assert!(is_image("scan.tiff"));
-        assert!(!is_image("doc.pdf"));
-        assert_eq!(mime("x.jpg", None), "image/jpeg");
-        assert_eq!(mime("x.pdf", None), "application/pdf");
-        assert_eq!(mime("x", Some("gif")), "image/gif");
-        assert_eq!(mime("x.unknown", None), "image/png");
-    }
-
-    #[test]
-    fn symbol_option_values_parse() {
-        use super::{kv, normalize_kind, parse_detail};
-        assert_eq!(parse_detail("names"), Some(1));
-        assert_eq!(parse_detail("SIGS"), Some(2));
-        assert_eq!(parse_detail("3"), Some(3));
-        assert_eq!(parse_detail("verbose"), None);
-        assert_eq!(normalize_kind("DEF"), "fn");
-        assert_eq!(normalize_kind("func"), "fn");
-        assert_eq!(normalize_kind("struct"), "struct");
-        assert_eq!(kv("--symbol-max=5", "--symbol-max"), Some("5"));
-        assert_eq!(kv("--symbol-max:7", "--symbol-max"), Some("7"));
-        assert_eq!(kv("--symbol-maxx=1", "--symbol-max"), None);
-    }
-
-    #[test]
-    fn line_numbers_are_right_aligned() {
-        let text = (1..=10).map(|i| format!("l{i}")).collect::<Vec<_>>().join("\n");
-        let numbered = with_line_numbers(&text);
-        assert_eq!(numbered.lines().next().unwrap(), " 1 | l1");
-        assert!(numbered.lines().last().unwrap().starts_with("10 | "));
-    }
-
-    // -----------------------------------------------------------------------
-    // Symbol extraction across languages
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn python_classes_and_methods_nest_by_indentation() {
-        let src = "class Box:\n    def open(self):\n        pass\n\ndef close():\n    return 1\n";
-        let syms = extract_symbols(src, "py");
-        let got: Vec<(&str, &str, usize)> = syms
-            .iter()
-            .map(|s| (s.kind, s.name.as_str(), s.depth))
-            .collect();
-        assert_eq!(got, vec![("class", "Box", 0), ("fn", "open", 1), ("fn", "close", 0)]);
-    }
-
-    #[test]
-    fn javascript_exports_and_classes_are_found() {
-        let src = "export function greet(name) {\n  return name;\n}\nclass Box {}\n";
-        let syms = extract_symbols(src, "js");
-        let got: Vec<(&str, &str)> = syms.iter().map(|s| (s.kind, s.name.as_str())).collect();
-        assert_eq!(got, vec![("fn", "greet"), ("class", "Box")]);
-    }
-
-    #[test]
-    fn go_methods_report_their_name_not_the_receiver() {
-        let src = "func (r *Repo) Save() error {\n\treturn nil\n}\n";
-        let syms = extract_symbols(src, "go");
-        assert_eq!(syms.len(), 1);
-        assert_eq!(syms[0].kind, "fn");
-        assert_eq!(syms[0].name, "Save");
-    }
-
-    #[test]
-    fn comments_and_string_literals_are_not_declarations() {
-        let src = "// fn commented() {}\nlet s = \"fn quoted() {}\";\n/// fn doc() {}\n";
-        let syms = extract_symbols(src, "rs");
-        assert!(syms.is_empty(), "{syms:?}");
-    }
-
-    #[test]
-    fn bodyless_trait_methods_do_not_hide_following_items() {
-        let src = "trait T {\n    fn m(&self);\n    fn n(&self) {}\n}\n";
-        let syms = extract_symbols(src, "rs");
-        let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, vec!["T", "m", "n"]);
-    }
-
-    #[test]
-    fn rendering_handles_empty_and_truncated_lists() {
-        use super::llmfmt::render_symbols;
-        let (text, total) = render_symbols(&[], 2, 10, &[]);
-        assert_eq!(total, 0);
-        assert!(text.contains("(no symbols found)"), "{text}");
-
-        let syms = extract_symbols("fn a() {}\nfn b() {}\nfn c() {}\n", "rs");
-        let (text, total) = render_symbols(&syms, 2, 2, &[]);
-        assert_eq!(total, 3);
-        assert!(text.contains("... 1 more (raise with --symbol-max=<n>)"), "{text}");
-    }
-
-    #[test]
-    fn names_level_gives_one_row_per_symbol() {
-        use super::llmfmt::render_symbols;
-        let syms = extract_symbols("pub struct Foo;\n", "rs");
-        let (text, _) = render_symbols(&syms, 1, 10, &[]);
-        assert!(
-            text.lines().any(|l| l.contains("struct") && l.trim_end().ends_with("Foo")),
-            "{text}"
-        );
-    }
-
-    #[test]
-    fn kind_filter_applies_while_rendering() {
-        use super::llmfmt::render_symbols;
-        let syms = extract_symbols("pub struct A;\nfn b() {}\n", "rs");
-        let (text, total) = render_symbols(&syms, 2, 10, &["fn".to_string()]);
-        assert_eq!(total, 1);
-        assert!(text.contains("fn b()"), "{text}");
-        assert!(!text.contains("struct A"), "{text}");
-    }
-
-    // -----------------------------------------------------------------------
-    // Relative names
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn relative_names_handle_trailing_separators_and_no_root() {
-        use std::path::Path;
-        let roots = vec!["C:/dev/x/".to_string()];
-        let cwd = Path::new("C:\\dev\\test");
-        assert_eq!(relative_name_with("C:\\dev\\x\\y.rs", cwd, &roots), "y.rs");
-        assert_eq!(
-            relative_name_with("C:/dev/x/deep/er/z.rs", cwd, &roots),
-            "deep/er/z.rs"
-        );
-        assert_eq!(relative_name_with("D:\\other\\w.rs", cwd, &[]), "w.rs");
     }
 }
